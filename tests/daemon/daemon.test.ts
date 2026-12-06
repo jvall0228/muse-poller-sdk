@@ -308,3 +308,168 @@ test("CLI: missing config exits 2 with a JSON error", () => {
   expect(r.status).toBe(2);
   expect(JSON.parse(r.stderr.trim().split("\n").at(-1)!).event).toBe("config_error");
 });
+
+// --- thread-reply sweep ---
+
+// Adapter without thread support: hides the inherited fetchThread.
+class NoThreadSource extends FakeSource {
+  override fetchThread = undefined as unknown as FakeSource["fetchThread"];
+}
+const threadsState = (c: daemon.Config) => {
+  const p = join(sd(c), "threads.json");
+  return existsSync(p) ? readJson(p).channels : null;
+};
+const oneChannel = () => cfg({ channels: [{ id: "c1", name: "team-queue" }] });
+
+test("thread reply queued with thread_ts, no duplicates on re-poll", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src); // baseline
+  const parent = src.push("c1", "task");
+  await run1(c, src); // parent queued + registered
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+  src.pushReply(parent.id as string, "follow-up");
+  src.pushReply(parent.id as string, "second reply", "bob");
+  await run1(c, src);
+  const lines = queue(c);
+  expect(lines.map((q) => q.text)).toEqual(["task", "follow-up", "second reply"]);
+  expect(lines[1].thread_ts).toBe(parent.id);
+  expect(lines[2].thread_ts).toBe(parent.id);
+  expect(threadsState(c).c1[parent.id as string].last_reply).toBe("4");
+  await run1(c, src); // no duplicates on re-poll
+  expect(queue(c)).toHaveLength(3);
+});
+
+test("thread baseline queues nothing", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  const parent = src.push("c1", "task");
+  src.pushReply(parent.id as string, "already here");
+  await run1(c, src); // baseline: both are history
+  expect(queue(c)).toEqual([]);
+  src.pushReply(parent.id as string, "new reply");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["new reply"]);
+});
+
+test("thread bot replies filtered", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "from bot", "bot");
+  src.pushReply(parent.id as string, "from alice");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "from alice"]);
+});
+
+test("thread parent gaining its first reply late", async () => {
+  // The registration rule: a parent with no replies when first seen must
+  // still be tracked, or its first reply (after it passes the cursor)
+  // is missed forever.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src); // queued, no replies yet
+  src.push("c1", "other"); // parent passes out of the fetch window
+  await run1(c, src);
+  src.pushReply(parent.id as string, "late first reply");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "other", "late first reply"]);
+});
+
+test("adapter without thread support behaves as before", async () => {
+  const c = oneChannel();
+  const src = new NoThreadSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "never seen");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+  expect(threadsState(c)).toBeNull(); // no threads.json, no extra calls
+  expect(src.threadCalls).toEqual([]);
+});
+
+test("thread fetch failure skipped, cycle succeeds", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "reply");
+  src.failThread(parent.id as string, 500);
+  expect(await run1(c, src)).toBe(0); // skipped, cycle still ok
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+  expect(typeof readJson(join(sd(c), "last-seen.json")).polled_at).toBe("string");
+  src.recoverThread(parent.id as string);
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "reply"]);
+});
+
+test("thread fetch 401 exits with an auth marker", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "reply");
+  src.failThread(parent.id as string, 401, "token expired");
+  expect(await run1(c, src)).toBe(1);
+  expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+});
+
+test("thread config validation fails fast", () => {
+  const bad: Array<Record<string, unknown>> = [
+    { thread_sweep_per_poll: -1 }, { thread_sweep_per_poll: 1.5 },
+    { thread_retention_days: 0 }, { max_tracked_threads: 0 },
+  ];
+  for (const over of bad) expect(() => cfg(over)).toThrow(daemon.ConfigError);
+});
+
+test("thread pruning by retention", async () => {
+  const c = oneChannel();
+  mkdirSync(sd(c), { recursive: true });
+  const old = new Date(Date.now() - 30 * 86400 * 1000).toISOString();
+  const now = new Date().toISOString();
+  writeFileSync(join(sd(c), "threads.json"), JSON.stringify({ channels: { c1: {
+    "1": { last_reply: "1", last_checked: old, last_activity: old },
+    "2": { last_reply: "2", last_checked: now, last_activity: now },
+  } } }));
+  await run1(c, new FakeSource());
+  expect(Object.keys(threadsState(c).c1)).toEqual(["2"]);
+});
+
+test("thread sweep budget round-robin", async () => {
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }], thread_sweep_per_poll: 1 });
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const a = src.push("c1", "a");
+  const b = src.push("c1", "b");
+  await run1(c, src); // both queued; one thread baselined
+  await run1(c, src); // the other baselined
+  src.pushReply(a.id as string, "reply a");
+  src.pushReply(b.id as string, "reply b");
+  // Budget 1: at most one reply per poll, and both arrive within a few
+  // polls. The exact order depends on millisecond timestamp ties between
+  // back-to-back test polls (production polls are seconds apart, so ties
+  // don't occur there), so the test asserts the budget and eventual
+  // delivery, not which reply lands first.
+  const before = queue(c).length;
+  for (let polls = 0; polls < 8 && queue(c).length < before + 2; polls++) {
+    const n = queue(c).length;
+    await run1(c, src);
+    expect(queue(c).length - n).toBeLessThanOrEqual(1); // budget respected
+  }
+  expect(queue(c).map((q) => q.text).sort()).toEqual(["a", "b", "reply a", "reply b"]);
+});

@@ -37,6 +37,18 @@
 //                        POLLER_STATE_ROOT overrides the default)
 //   queue_lock_wait_secs optional, default 30: how long an append waits for
 //                        queue.lock before the cycle counts as failed
+//   thread_sweep_per_poll optional, default 3: max thread reads per poll
+//                        cycle across all channels (0 disables the sweep).
+//                        A thread read is one source call, bounded by
+//                        call_timeout_secs, so the worst case a cycle grows
+//                        is thread_sweep_per_poll * call_timeout_secs -
+//                        size the budget so the typical cycle stays under
+//                        poll_secs.
+//   thread_retention_days optional, default 7: a tracked thread with no new
+//                        replies for this long is forgotten (pruned).
+//   max_tracked_threads optional, default 100: cap on tracked parents
+//                        across all channels; the oldest-quiet threads go
+//                        first.
 //
 // Notes:
 // - Per-channel errors are caught inside pollOnce so one bad channel does
@@ -124,6 +136,9 @@ export type Config = {
   adapterOptions: Record<string, unknown>;
   stateRoot: string;
   queueLockWaitSecs: number;
+  threadSweepPerPoll: number;
+  threadRetentionDays: number;
+  maxTrackedThreads: number;
   baseDir: string;
 };
 
@@ -141,6 +156,13 @@ export interface Source {
   /** The JSONL line per item. Include every field the worker's decision
    *  rules need (who it is for, channel, author, timestamp). */
   toQueueItem(channel: Channel, item: Item): Item;
+  /** Replies to one parent item, newest first, parent excluded (the adapter
+   *  strips it - e.g. Slack conversations.replies returns the parent too;
+   *  drop the message whose cursor is the parent cursor). Optional: the
+   *  daemon only calls this when the adapter defines it. Throw SourceError
+   *  on failure; the daemon skips a failed thread and treats a 401 as a
+   *  credential-wide failure, so it exits. */
+  fetchThread?(channel: Channel, parentCursor: string): Promise<Item[]>;
 }
 
 // --------------------------------------------------------------------------
@@ -160,6 +182,13 @@ function plainName(o: Record<string, unknown>, key: string): string {
   if (typeof v !== "string" || !v || v.includes("/") || v === "." || v === "..") {
     throw new ConfigError(`config: ${key} must be a non-empty name without slashes`);
   }
+  return v;
+}
+
+function intNum(o: Record<string, unknown>, key: string, min: number): number {
+  const v = o[key];
+  if (typeof v !== "number" || !Number.isInteger(v)) throw new ConfigError(`config: ${key} must be an integer`);
+  if (v < min) throw new ConfigError(`config: ${key} must be >= ${min}`);
   return v;
 }
 
@@ -223,6 +252,9 @@ export function parseConfig(raw: unknown, baseDir = "."): Config {
     adapterOptions: options as Record<string, unknown>,
     stateRoot: root,
     queueLockWaitSecs: "queue_lock_wait_secs" in o ? num(o, "queue_lock_wait_secs") : 30,
+    threadSweepPerPoll: "thread_sweep_per_poll" in o ? intNum(o, "thread_sweep_per_poll", 0) : 3,
+    threadRetentionDays: "thread_retention_days" in o ? num(o, "thread_retention_days", 0) : 7,
+    maxTrackedThreads: "max_tracked_threads" in o ? intNum(o, "max_tracked_threads", 1) : 100,
     baseDir,
   };
 }
@@ -399,6 +431,163 @@ const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const errStatus = (e: unknown) => (e as { status?: unknown } | null)?.status ?? null;
 
 // --------------------------------------------------------------------------
+// Thread-reply sweep
+
+// threads.json: {"channels": {channelId: {parentCursor:
+//   {"last_reply": cursor | null, "last_checked": ISO, "last_activity": ISO}}}}
+// last_reply null means registered but not yet baselined: the first sweep
+// fetch records the newest reply cursor and queues nothing.
+export type ThreadEntry = { last_reply: string | null; last_checked: string; last_activity: string };
+export type Threads = Record<string, Record<string, ThreadEntry>>;
+const THREADS_FILE = "threads.json";
+
+function threadCapable(source: Source): boolean {
+  return typeof source.fetchThread === "function";
+}
+
+function isoToEpoch(s: unknown): number {
+  const t = Date.parse(String(s));
+  return Number.isFinite(t) ? t : 0; // unparseable: treat as ancient, so pruning drops it
+}
+
+function loadThreads(c: Config): Threads {
+  try {
+    const path = join(stateDir(c), THREADS_FILE);
+    if (!existsSync(path)) return {};
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    if (!parsed || typeof parsed !== "object") return {};
+    const chans = (parsed as Record<string, unknown>).channels;
+    if (!chans || typeof chans !== "object") return {};
+    const out: Threads = {};
+    for (const [chId, parents] of Object.entries(chans as Record<string, unknown>)) {
+      if (!parents || typeof parents !== "object") continue;
+      const entries: Record<string, ThreadEntry> = {};
+      for (const [parent, e] of Object.entries(parents as Record<string, unknown>)) {
+        if (e && typeof e === "object" && "last_reply" in (e as Record<string, unknown>)) {
+          const en = e as Record<string, unknown>;
+          entries[parent] = {
+            last_reply: (en.last_reply as string | null) ?? null,
+            last_checked: String(en.last_checked ?? ""),
+            last_activity: String(en.last_activity ?? ""),
+          };
+        }
+      }
+      if (Object.keys(entries).length > 0) out[chId] = entries;
+    }
+    return out;
+  } catch {
+    // Corrupt state is logged, not silently re-baselined: starting empty
+    // forgets the tracked threads (their later replies are missed until the
+    // parent is seen in a channel fetch again), it never re-queues.
+    log("warn", "threads_state_unreadable",
+      { detail: "starting with empty thread state; tracked threads are forgotten" });
+    return {};
+  }
+}
+
+function saveThreads(c: Config, threads: Threads): void {
+  mkdirSync(stateDir(c), { recursive: true });
+  atomicWriteJson(join(stateDir(c), THREADS_FILE), { channels: threads });
+}
+
+function registerParents(source: Source, channel: Channel, items: Item[], threads: Threads): void {
+  // Every fetched item becomes a tracked thread parent - a parent that has
+  // no replies yet can gain its first one at any time, and the daemon never
+  // sees it again once it passes the channel cursor, so "has replies now"
+  // cannot be the registration test. Registration is idempotent, so a poll
+  // that fails before the state is saved simply re-registers the same
+  // parents next poll.
+  const now = new Date().toISOString();
+  const chan = (threads[channel.id] ??= {});
+  for (const item of items) {
+    const parent = source.cursorOf(item);
+    if (!(parent in chan)) {
+      chan[parent] = { last_reply: null, last_checked: "", last_activity: now };
+    }
+  }
+}
+
+function pruneThreads(c: Config, threads: Threads): void {
+  const now = Date.now();
+  const retentionMs = c.threadRetentionDays * 86400 * 1000;
+  for (const chId of Object.keys(threads)) {
+    const parents = threads[chId];
+    for (const parent of Object.keys(parents)) {
+      if (now - isoToEpoch(parents[parent].last_activity) > retentionMs) delete parents[parent];
+    }
+    if (Object.keys(parents).length === 0) delete threads[chId];
+  }
+  const total = Object.values(threads).reduce((n, ps) => n + Object.keys(ps).length, 0);
+  if (total > c.maxTrackedThreads) {
+    const flat = Object.entries(threads).flatMap(([chId, ps]) =>
+      Object.entries(ps).map(([parent, e]) => [e.last_activity, chId, parent] as [string, string, string]));
+    flat.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    for (const [, chId, parent] of flat.slice(0, total - c.maxTrackedThreads)) {
+      delete threads[chId][parent];
+      if (Object.keys(threads[chId]).length === 0) delete threads[chId];
+    }
+  }
+}
+
+async function sweepThreads(c: Config, source: Source, threads: Threads, dryRun: boolean):
+    Promise<{ queued: number; credentialError: unknown }> {
+  const budget = c.threadSweepPerPoll;
+  if (budget <= 0 || !threadCapable(source)) return { queued: 0, credentialError: null };
+  if (dryRun) {
+    // A dry run writes no thread state: skip the sweep, say so once.
+    log("info", "thread_sweep_skipped", { detail: "dry run writes no thread state" });
+    return { queued: 0, credentialError: null };
+  }
+  const channels = new Map(c.channels.map((ch) => [ch.id, ch]));
+  const candidates = Object.entries(threads).flatMap(([chId, ps]) =>
+    Object.entries(ps).map(([parent, e]) => [e.last_checked, chId, parent] as [string, string, string]));
+  candidates.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  let queued = 0;
+  const now = new Date().toISOString();
+  for (const [, chId, parent] of candidates.slice(0, budget)) {
+    const ch = channels.get(chId);
+    if (!ch) continue; // channel left the config; pruned below
+    const entry = threads[chId][parent];
+    let replies: Item[];
+    try {
+      replies = await source.fetchThread!(ch, parent);
+    } catch (e) {
+      if (isCredentialError(e)) return { queued, credentialError: e };
+      log("warn", "thread_failed", { channel: ch.name, parent, error: errMsg(e).slice(0, 500), status: errStatus(e) });
+      continue;
+    }
+    if (!Array.isArray(replies)) {
+      log("warn", "thread_failed", { channel: ch.name, parent, error: "unexpected non-array response" });
+      continue;
+    }
+    entry.last_checked = now;
+    const lastReply = entry.last_reply;
+    if (lastReply === null) {
+      // First fetch baselines: record the newest reply cursor, queue
+      // nothing. The worker reads the thread when it handles the parent,
+      // so these replies are already visible to it.
+      entry.last_reply = replies.length > 0 ? source.cursorOf(replies[0]) : parent;
+      log("info", "thread_baseline", { channel: ch.name, parent, seen: replies.length });
+      continue;
+    }
+    // Source returns newest-first; queue oldest-first.
+    const fresh = replies.filter((r) => source.cursorOf(r) !== parent && source.isNew(r, lastReply)).reverse();
+    if (fresh.length > 0) {
+      appendQueue(c, fresh.map((i) => JSON.stringify(source.toQueueItem(ch, i))));
+      queued += fresh.length;
+      entry.last_reply = source.cursorOf(fresh[fresh.length - 1]);
+      entry.last_activity = now;
+      log("info", "thread_queued", { channel: ch.name, parent, count: fresh.length });
+    }
+  }
+  pruneThreads(c, threads);
+  return { queued, credentialError: null };
+}
+
+// --------------------------------------------------------------------------
+// Polling
+
+// --------------------------------------------------------------------------
 // Polling
 
 type PollResult = {
@@ -410,13 +599,15 @@ type PollResult = {
   credentialError: unknown;
 };
 
-async function pollOnce(c: Config, source: Source, lastSeen: LastSeen, dryRun: boolean): Promise<PollResult> {
+async function pollOnce(c: Config, source: Source, lastSeen: LastSeen, dryRun: boolean,
+    threads?: Threads): Promise<PollResult> {
   const next: LastSeen = { ...lastSeen };
   let queued = 0;
   let failedChannels = 0;
   const failedIds = new Set<string>();
   let authError: unknown = null;
   let credentialError: unknown = null;
+  const sweepOn = threads !== undefined && c.threadSweepPerPoll > 0 && threadCapable(source);
   for (const ch of c.channels) {
     try {
       const after = lastSeen[ch.id];
@@ -430,6 +621,7 @@ async function pollOnce(c: Config, source: Source, lastSeen: LastSeen, dryRun: b
         continue;
       }
       const newest = source.cursorOf(items[0]);
+      if (sweepOn && !dryRun) registerParents(source, ch, items, threads);
       if (after === undefined) {
         // First sight of this channel: baseline only, queue nothing.
         if (!dryRun) next[ch.id] = newest;
@@ -460,6 +652,12 @@ async function pollOnce(c: Config, source: Source, lastSeen: LastSeen, dryRun: b
       log("warn", "channel_failed", { channel: ch.name, error: errMsg(e).slice(0, 500), status: errStatus(e) });
     }
   }
+  if (sweepOn) {
+    // threads is defined here: sweepOn requires it (see above).
+    const swept = await sweepThreads(c, source, threads!, dryRun);
+    queued += swept.queued;
+    if (swept.credentialError) credentialError = swept.credentialError;
+  }
   return { next, queued, failedChannels, failedIds, authError, credentialError };
 }
 
@@ -481,7 +679,8 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
   mkdirSync(stateDir(c), { recursive: true });
   if (opts.dryRun) {
     log("info", "dry_run", { detail: "one cycle, writing nothing" });
-    await pollOnce(c, source, loadLastSeen(c), true);
+    const sweepOn = c.threadSweepPerPoll > 0 && threadCapable(source);
+    await pollOnce(c, source, loadLastSeen(c), true, sweepOn ? loadThreads(c) : undefined);
     log("info", "dry_run_done");
     return 0;
   }
@@ -493,6 +692,8 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
     log("info", "start", { name: c.name, poll_secs: c.pollSecs, jitter_secs: c.pollJitterSecs,
       stop_file: c.stopFileName, channels: c.channels.map((ch) => ch.name) });
     let lastSeen = loadLastSeen(c);
+    const sweepOn = c.threadSweepPerPoll > 0 && threadCapable(source);
+    const threads: Threads = sweepOn ? loadThreads(c) : {};
     let failures = 0;
     let polls = 0;
     const channelFailures: Record<string, number> = {};
@@ -505,7 +706,7 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
       let backoffSecs: number | null = null;
       const stepFor = (n: number) => c.backoffStepsSecs[Math.min(n - 1, c.backoffStepsSecs.length - 1)];
       try {
-        const res = await pollOnce(c, source, lastSeen, false);
+        const res = await pollOnce(c, source, lastSeen, false, sweepOn ? threads : undefined);
         // Exit at once only for a credential-wide failure (a 401 on any
         // channel) or when an auth error hit every channel in the cycle.
         if (res.credentialError || (res.authError && res.failedChannels === c.channels.length)) {
@@ -545,6 +746,7 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
           lastSeen = res.next;
           // Heartbeat on every successful cycle, even a quiet one.
           saveLastSeen(c, lastSeen);
+          if (sweepOn) saveThreads(c, threads);
           failures = 0;
           log("info", "poll_ok", { queued: res.queued, failed_channels: res.failedChannels,
             duration_ms: now() - start });
