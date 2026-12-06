@@ -33,14 +33,15 @@ All under `templates/`. Queue, cursor, worker lock, alive file, worker and daemo
 
 ## The Source interface
 
-The only code you write for a new source. The daemon never looks inside an item except through these four methods.
+The only code you write for a new source. The daemon never looks inside an item except through these four methods, plus one optional thread method.
 
 | Python (`Source` protocol) | TypeScript (`Source` interface) | Contract |
 |---|---|---|
 | `fetch(channel, since)` | `fetch(channel, since)` | Return recent items, newest first. `since` is the channel cursor, or none when there is no cursor yet: return recent items unfiltered (the daemon baselines from them and queues none). Raise `SourceError` on failure. |
-| `is_new(item, since)` | `isNew(item, since)` | Which items are queue items. Filter the bot's own items and system items. `ts > since` alone queues the bot's own replies. |
+| `is_new(item, since)` | `isNew(item, since)` | Which items are queue items. Filter the bot's own items and system items, and filter by `since` (the thread sweep relies on it: `fetch_thread` returns the whole thread). `ts > since` alone queues the bot's own replies. |
 | `cursor_of(item)` | `cursorOf(item)` | The cursor value that marks this item as seen. |
 | `to_queue_item(channel, item)` | `toQueueItem(channel, item)` | The JSONL line per item. Include every field the worker's decision rules need (who it is for, channel, author, timestamp, thread state). |
+| `fetch_thread(channel, parent_cursor)` *(optional)* | `fetchThread(channel, parentCursor)` *(optional)* | Return a parent's thread replies, newest first, parent excluded. Only if the source has threads (Slack: `conversations.replies` / the gateway `slack-muse_read_thread`). An adapter without it gets no thread sweep and behaves exactly as before. |
 
 The adapter module exports `make_source(config)` (Python) / `makeSource(config)` (TS), receiving the parsed config. It enforces `call_timeout_secs`, retries rate limits (`retry_after`), and reads credentials from the environment or a secrets store, never hard-coded or committed. Errors are `SourceError(msg, status)`; a 401 means auth (expired or revoked credential) and the daemon exits on it; 403 is added only where the source documents it as auth. The auth check reads `status`, never message text.
 
@@ -64,6 +65,9 @@ JSON, all times in seconds. Chosen with `--config <path>` or `POLLER_CONFIG`. An
 | `adapter_options` | no | Free-form object read by the adapter |
 | `state_root` | no | Default `~/hooks/state`; env `POLLER_STATE_ROOT` overrides the default |
 | `queue_lock_wait_secs` | no | Default 30: how long an append waits for `queue.lock` before the poll counts as failed |
+| `thread_sweep_per_poll` | no | Default 3: thread reads per poll cycle across all channels, least-recently-checked first. 0 disables the sweep. Only used when the adapter implements `fetch_thread`. |
+| `thread_retention_days` | no | Default 7: prune tracked threads with no new replies for this long |
+| `max_tracked_threads` | no | Default 100: cap on tracked parents; oldest-quiet first |
 
 ## Placeholders
 

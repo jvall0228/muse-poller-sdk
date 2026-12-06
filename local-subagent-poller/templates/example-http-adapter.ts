@@ -37,7 +37,12 @@ export function makeSource(config: Config): Source {
       if (!Array.isArray(body)) throw new SourceError("unexpected non-array response");
       return body as Item[];
     },
-    isNew: (item) => item.author_id !== selfId,
+    // The thread sweep relies on this filtering by `since`: fetchThread
+    // returns the whole thread, so a reply already queued must not count
+    // as new. (The channel loop is unaffected — fetch already filters by
+    // `since` there.)
+    isNew: (item, since) =>
+      (since === undefined || String(item.id) > since) && item.author_id !== selfId,
     cursorOf: (item) => String(item.id),
     toQueueItem: (channel, item) => ({
       id: item.id,

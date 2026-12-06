@@ -222,12 +222,14 @@ flowchart TB
         ERR["error.json"]
         CW["channel-warning.json"]
         QL["queue.lock"]
+        TH["threads.json<br/>per-parent reply state"]
         ARC["queue.TIMESTAMP.jsonl"]
     end
     D["Daemon"] -->|"append"| Q
     D -->|"write every successful poll"| LS
     D -->|"write on give-up"| ERR
     D -->|"write, one channel failing"| CW
+    D -->|"write every successful poll"| TH
     W["Worker"] -->|"advance per handled task"| CUR
     W -->|"touch every iteration"| AL
     W -->|"take and release"| LK
@@ -249,6 +251,7 @@ flowchart TB
 | `channel-warning.json` | Daemon, one channel failing while others succeed | Operator | Report it, do not restart for it |
 | `queue.lock` | — (lock file, never written as data) | Daemon, router, hook, rotation | Serializes appends, rotation, and the hook's read |
 | `queue.TIMESTAMP.jsonl` | `rotate-queue.sh` (worker, when caught up) | Operator | Archived queue, newest 5 kept |
+| `threads.json` | Daemon, every successful poll (only when the adapter implements thread reads) | Daemon | Per-parent reply state (`last_reply`, `last_checked`, `last_activity`) — the thread-reply sweep's state; not a liveness signal |
 | `last-dispatched-seq.txt` | Router (Shape B) | Router | High-water mark — newest event already dispatched |
 
 The daemon's stop file and the worker's stop file live in the state root (`~/hooks/state/`), not in the poller's state directory — see [Stop files](#stop-files--worker-and-daemon-never-the-same-path). The hook's own state (`seen_absent`, `baselined`, `woke_at`) lives in the hook runtime's per-hook state file.
@@ -373,7 +376,7 @@ docs/
 
 ## Status
 
-Built 2026-11-13. Adversarially reviewed the same day (3 blocking defects found and fixed, see `docs/verification.md`). A second review (25 line comments on draft PR 1) landed the same day and was addressed in 1.0.1 — worker lock, cursor-based outstanding, untrusted-data rule, daemon heartbeat and auth exits, atomic state writes, single-instance lock, genericization of the public copy (see `CHANGELOG.md`). 1.1.0 turned the daemons into tested modules with source adapters and a config file, and added the lock and rotation scripts (see `CHANGELOG.md`). 1.2.0 added the watchdog and the resolve gate; 1.2.1 split the worker and daemon stop files. 1.3.0 (2026-11-14) brought the public skill copies up to the live pollers: native Muse skill format, the side-chat-agent worker shape, and the 1.1.0/1.2.1 sync, merged with the upstream flock/rotation discipline preserved (see `CHANGELOG.md`). 1.4.0 (2026-11-14) corrects Shape B: the side-chat orchestrator delegates thinking to a warm reply worker, with the reply-loop refinements (debounce, dynamic reply shape, ack-when-busy, jump-the-line) and the supporting mechanisms (snapshot, local-first reads, introspection, detached side effects) (see `CHANGELOG.md`). Shape B is proven by one instance per variant (a live game session); a second orchestrator-style build is what would confirm the generalization.
+Built 2026-11-13. Adversarially reviewed the same day (3 blocking defects found and fixed, see `docs/verification.md`). A second review (25 line comments on draft PR 1) landed the same day and was addressed in 1.0.1 — worker lock, cursor-based outstanding, untrusted-data rule, daemon heartbeat and auth exits, atomic state writes, single-instance lock, genericization of the public copy (see `CHANGELOG.md`). 1.1.0 turned the daemons into tested modules with source adapters and a config file, and added the lock and rotation scripts (see `CHANGELOG.md`). 1.2.0 added the watchdog and the resolve gate; 1.2.1 split the worker and daemon stop files. 1.3.0 (2026-11-14) brought the public skill copies up to the live pollers: native Muse skill format, the side-chat-agent worker shape, and the 1.1.0/1.2.1 sync, merged with the upstream flock/rotation discipline preserved (see `CHANGELOG.md`). 1.4.0 (2026-11-14) corrects Shape B: the side-chat orchestrator delegates thinking to a warm reply worker, with the reply-loop refinements (debounce, dynamic reply shape, ack-when-busy, jump-the-line) and the supporting mechanisms (snapshot, local-first reads, introspection, detached side effects) (see `CHANGELOG.md`). 1.5.0 (2026-12-06) adds the thread-reply sweep: the daemon tracks every parent in `threads.json` and queues new thread replies as queue items, via an optional `fetch_thread` adapter method (see `CHANGELOG.md`, ADR-22). Shape B is proven by one instance per variant (a live game session); a second orchestrator-style build is what would confirm the generalization.
 
 ## License
 

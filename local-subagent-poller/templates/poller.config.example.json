@@ -16,5 +16,8 @@
     "base_url": "https://api.example.invalid/v1",
     "token_env": "EXAMPLE_SOURCE_TOKEN",
     "self_id": "bot-user-id"
-  }
+  },
+  "thread_sweep_per_poll": 3,
+  "thread_retention_days": 7,
+  "max_tracked_threads": 100
 }
