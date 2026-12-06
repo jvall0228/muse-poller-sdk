@@ -463,3 +463,44 @@ def test_thread_sweep_budget_round_robin(tmp_path):
     assert [x["text"] for x in queue_lines(cfg)] == ["a", "b", "reply b"]
     run(cfg, src, max_polls=1, sleep=lambda s: None)  # the other next poll
     assert [x["text"] for x in queue_lines(cfg)] == ["a", "b", "reply b", "reply a"]
+
+
+class ParentLeakingSource(FakeSource):
+    """Hostile adapter: fetch_thread returns the parent itself (violating
+    the contract). The daemon must skip it, not queue the parent again."""
+
+    def fetch_thread(self, channel, parent_cursor):
+        parent = next(i for i in self.items[channel.id] if i["id"] == parent_cursor)
+        return [parent] + super().fetch_thread(channel, parent_cursor)
+
+
+def test_thread_parent_returned_by_fetch_is_skipped(tmp_path):
+    cfg = make_config(tmp_path)
+    src = ParentLeakingSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parent = src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # parent queued + registered
+    src.push_reply(parent["id"], "follow-up")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    # The parent itself must not be re-queued; only the reply lands.
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "follow-up"]
+
+
+def test_thread_corrupt_state_starts_empty_never_requeues(tmp_path):
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parent = src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    src.push_reply(parent["id"], "follow-up")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # reply queued
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "follow-up"]
+    # Corrupt the thread state on disk, then poll again: the daemon must
+    # keep polling and must not re-queue the history it forgot.
+    with open(os.path.join(cfg.state_dir, "threads.json"), "w") as f:
+        f.write("{not json")
+    src.push("c1", "later")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "follow-up", "later"]

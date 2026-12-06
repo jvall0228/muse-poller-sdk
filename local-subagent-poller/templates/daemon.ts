@@ -546,7 +546,7 @@ async function sweepThreads(c: Config, source: Source, threads: Threads, dryRun:
   const now = new Date().toISOString();
   for (const [, chId, parent] of candidates.slice(0, budget)) {
     const ch = channels.get(chId);
-    if (!ch) continue; // channel left the config; pruned below
+    if (!ch) continue; // channel left the config; skipped, pruned by retention
     const entry = threads[chId][parent];
     let replies: Item[];
     try {

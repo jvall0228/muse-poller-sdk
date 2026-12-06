@@ -564,7 +564,7 @@ def _sweep_threads(config: Config, source: Source, threads: Threads) -> int:
     for _, ch_id, parent in candidates[:budget]:
         ch = channels.get(ch_id)
         if ch is None:
-            continue  # channel left the config; pruned below
+            continue  # channel left the config; skipped, pruned by retention
         entry = threads[ch_id][parent]
         try:
             replies = source.fetch_thread(ch, parent)

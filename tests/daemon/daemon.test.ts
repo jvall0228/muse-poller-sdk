@@ -473,3 +473,43 @@ test("thread sweep budget round-robin", async () => {
   }
   expect(queue(c).map((q) => q.text).sort()).toEqual(["a", "b", "reply a", "reply b"]);
 });
+
+class ParentLeakingSource extends FakeSource {
+  // Hostile adapter: fetchThread returns the parent itself (violating the
+  // contract). The daemon must skip it, not queue the parent again.
+  override async fetchThread(channel: daemon.Channel, parentCursor: string): Promise<daemon.Item[]> {
+    const parent = (this.items[channel.id] ?? []).find((i) => String(i.id) === parentCursor)!;
+    return [parent, ...(await super.fetchThread(channel, parentCursor))];
+  }
+}
+
+test("thread parent returned by fetch is skipped", async () => {
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new ParentLeakingSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src); // parent queued + registered
+  src.pushReply(parent.id as string, "follow-up");
+  await run1(c, src);
+  // The parent itself must not be re-queued; only the reply lands.
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "follow-up"]);
+});
+
+test("thread corrupt state starts empty, never re-queues", async () => {
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "follow-up");
+  await run1(c, src); // reply queued
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "follow-up"]);
+  // Corrupt the thread state on disk, then poll again: the daemon must
+  // keep polling and must not re-queue the history it forgot.
+  writeFileSync(join(sd(c), "threads.json"), "{not json");
+  src.push("c1", "later");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "follow-up", "later"]);
+});
