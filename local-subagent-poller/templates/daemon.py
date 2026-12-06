@@ -96,6 +96,7 @@ import fcntl
 import importlib
 import importlib.util
 import json
+import math
 import os
 import random
 import sys
@@ -169,8 +170,10 @@ class Source(Protocol):
 
     def is_new(self, item: Item, since: str | None) -> bool:
         """Which items count as queue items. Filter the bot's own items and
-        any system items. `ts > since` alone is unsafe: it queues the bot's
-        own replies as new work."""
+        any system items, and filter by `since` (the thread sweep relies
+        on it: `fetch_thread` returns the whole thread, so a reply already
+        queued must not count as new). `ts > since` alone is unsafe: it
+        queues the bot's own replies as new work."""
         ...
 
     def cursor_of(self, item: Item) -> str:
@@ -187,9 +190,11 @@ class Source(Protocol):
         """Replies to one parent item, newest first, parent excluded (the
         adapter strips it - e.g. Slack conversations.replies returns the
         parent too; drop the message whose cursor is the parent cursor).
-        Optional: the daemon only calls this when the adapter defines it.
-        Raise SourceError on failure; the daemon skips a failed thread and
-        re-raises a 401 so it exits."""
+        Newest-first order is load-bearing: the baseline takes replies[0]
+        as the newest cursor. Optional: the daemon only calls this when
+        the adapter defines it. Raise SourceError on failure (auth as
+        status 401); the daemon skips a failed thread and re-raises a 401
+        so it exits."""
         ...
 
 
@@ -198,8 +203,8 @@ class Source(Protocol):
 
 def _number(d: dict[str, Any], key: str, minimum: float = 0.0, allow_equal: bool = False) -> float:
     v = d.get(key)
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        raise ConfigError(f"config: {key} must be a number")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ConfigError(f"config: {key} must be a finite number")
     if v < minimum or (v == minimum and not allow_equal):
         raise ConfigError(f"config: {key} must be {'>=' if allow_equal else '>'} {minimum}")
     return float(v)
@@ -453,7 +458,12 @@ def _thread_capable(source: Source) -> bool:
 
 def _iso_to_epoch(s: Any) -> float:
     try:
-        return datetime.fromisoformat(str(s)).replace(tzinfo=timezone.utc).timestamp()
+        dt = datetime.fromisoformat(str(s))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        # Convert, don't overwrite: .replace(tzinfo=...) on an aware value
+        # keeps the wall time and shifts the instant by the offset.
+        return dt.astimezone(timezone.utc).timestamp()
     except (ValueError, TypeError):
         return 0.0  # unparseable: treat as ancient, so pruning drops it
 
@@ -526,7 +536,13 @@ def _register_parents(source: Source, channel: Channel, items: list[Item],
 def _prune_threads(config: Config, threads: Threads) -> None:
     now = time.time()
     retention_secs = config.thread_retention_days * 86400
+    known = {ch.id for ch in config.channels}
     for ch_id in list(threads):
+        if ch_id not in known:
+            # Channel left the config: its threads are dead, not merely
+            # quiet — drop them now instead of waiting out retention.
+            del threads[ch_id]
+            continue
         parents = threads[ch_id]
         for parent in list(parents):
             if now - _iso_to_epoch(parents[parent].get("last_activity")) > retention_secs:
@@ -555,47 +571,67 @@ def _sweep_threads(config: Config, source: Source, threads: Threads) -> int:
     if budget <= 0:
         return 0
     channels = {ch.id: ch for ch in config.channels}
+    # Only configured channels are candidates: entries for a channel that
+    # left the config never succeed, so slicing before this filter would
+    # let them wedge the budget forever (they sort first and never move).
     candidates = sorted(
         ((e.get("last_checked", ""), ch_id, parent)
-         for ch_id, ps in threads.items() for parent, e in ps.items()),
+         for ch_id, ps in threads.items() if ch_id in channels
+         for parent, e in ps.items()),
         key=lambda t: t[0])
     queued = 0
     now = _now_us()
     for _, ch_id, parent in candidates[:budget]:
-        ch = channels.get(ch_id)
-        if ch is None:
-            continue  # channel left the config; skipped, pruned by retention
+        ch = channels[ch_id]
         entry = threads[ch_id][parent]
         try:
             replies = source.fetch_thread(ch, parent)
         except Exception as e:  # one bad thread must not stall the poll
             if is_auth_error(e):
                 raise
+            # Stamp the check so a permanently failing thread rotates to
+            # the back instead of wedging the budget forever.
+            entry["last_checked"] = now
             log("warn", "thread_failed", channel=ch.name, parent=parent,
                 error=str(e)[:500], status=getattr(e, "status", None))
             continue
         if not isinstance(replies, list):
+            entry["last_checked"] = now
             log("warn", "thread_failed", channel=ch.name, parent=parent,
                 error="unexpected non-list response")
             continue
         entry["last_checked"] = now
-        if entry.get("last_reply") is None:
-            # First fetch baselines: record the newest reply cursor, queue
-            # nothing. The worker reads the thread when it handles the
-            # parent, so these replies are already visible to it.
-            entry["last_reply"] = source.cursor_of(replies[0]) if replies else parent
-            log("info", "thread_baseline", channel=ch.name, parent=parent,
-                seen=len(replies))
+        try:
+            if entry.get("last_reply") is None:
+                # First fetch baselines: record the newest reply cursor,
+                # queue nothing. The parent itself is excluded first: an
+                # adapter that returns it (Slack's conversations.replies
+                # does) would otherwise baseline to the parent's cursor
+                # and re-queue the thread's history as new work.
+                non_parent = [r for r in replies if source.cursor_of(r) != parent]
+                entry["last_reply"] = (source.cursor_of(non_parent[0])
+                                       if non_parent else parent)
+                # Baseline counts as activity, so the thread is not
+                # pruned/evicted in the same poll it was first observed.
+                entry["last_activity"] = now
+                log("info", "thread_baseline", channel=ch.name, parent=parent,
+                    seen=len(replies))
+                continue
+            new = [r for r in replies
+                   if source.cursor_of(r) != parent and source.is_new(r, entry["last_reply"])]
+            new.reverse()  # newest-first from the source; queue oldest first
+            if new:
+                append_queue(config, [json.dumps(source.to_queue_item(ch, r)) for r in new])
+                queued += len(new)
+                entry["last_reply"] = source.cursor_of(new[-1])
+                entry["last_activity"] = now
+                log("info", "thread_queued", channel=ch.name, parent=parent, count=len(new))
+        except Exception as e:  # a poison reply or stuck queue must not kill the poll
+            if is_auth_error(e):
+                raise
+            log("warn", "thread_failed", channel=ch.name, parent=parent,
+                error=str(e)[:500], status=getattr(e, "status", None))
             continue
-        new = [r for r in replies
-               if source.cursor_of(r) != parent and source.is_new(r, entry["last_reply"])]
-        new.reverse()  # newest-first from the source; queue oldest first
-        if new:
-            append_queue(config, [json.dumps(source.to_queue_item(ch, r)) for r in new])
-            queued += len(new)
-            entry["last_reply"] = source.cursor_of(new[-1])
-            entry["last_activity"] = now
-            log("info", "thread_queued", channel=ch.name, parent=parent, count=len(new))
     _prune_threads(config, threads)
     return queued
 

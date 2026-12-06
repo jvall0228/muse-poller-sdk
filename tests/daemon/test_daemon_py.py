@@ -413,6 +413,9 @@ def test_thread_fetch_401_exits(tmp_path):
 @pytest.mark.parametrize("patch", [
     {"thread_sweep_per_poll": -1}, {"thread_sweep_per_poll": "3"},
     {"thread_retention_days": 0}, {"thread_retention_days": "7"},
+    {"thread_retention_days": float("nan")},
+    {"thread_retention_days": float("inf")},
+    {"poll_secs": float("nan")},
     {"max_tracked_threads": 0},
 ])
 def test_thread_config_validation(tmp_path, patch):
@@ -504,3 +507,107 @@ def test_thread_corrupt_state_starts_empty_never_requeues(tmp_path):
     src.push("c1", "later")
     run(cfg, src, max_polls=1, sleep=lambda s: None)
     assert [x["text"] for x in queue_lines(cfg)] == ["task", "follow-up", "later"]
+
+
+def test_thread_baseline_excludes_parent_leaked_by_fetch(tmp_path):
+    # Review B1: the baseline must exclude the parent first. An adapter
+    # that returns the parent (Slack's conversations.replies does) would
+    # otherwise baseline to the parent's cursor and re-queue history.
+    cfg = make_config(tmp_path)
+    src = ParentLeakingSource()
+    parent = src.push("c1", "task")
+    src.push_reply(parent["id"], "already here")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # baseline: both are history
+    assert queue_lines(cfg) == []
+    src.push_reply(parent["id"], "new reply")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert [x["text"] for x in queue_lines(cfg)] == ["new reply"]
+
+
+def test_thread_failing_thread_does_not_wedge_sweep(tmp_path):
+    # Review S1: a permanently failing thread must rotate to the back of
+    # the round-robin instead of consuming the budget every poll.
+    cfg = make_config(tmp_path, thread_sweep_per_poll=1)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    a = src.push("c1", "a")
+    b = src.push("c1", "b")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # both queued; one baselined
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # the other baselined
+    # Fail whichever of a/b was checked least recently (the one the sweep
+    # would fetch first) and put the reply on the other.
+    state = threads_state(cfg)["c1"]
+    failing = a if state[a["id"]]["last_checked"] < state[b["id"]]["last_checked"] else b
+    healthy = b if failing is a else a
+    src.fail_thread(failing["id"], 500)
+    src.push_reply(healthy["id"], "reply healthy")
+    for _ in range(6):
+        run(cfg, src, max_polls=1, sleep=lambda s: None)
+        if "reply healthy" in [x["text"] for x in queue_lines(cfg)]:
+            break
+    assert "reply healthy" in [x["text"] for x in queue_lines(cfg)]
+
+
+def test_thread_removed_channel_does_not_wedge_sweep(tmp_path):
+    # Review S2: entries for a channel that left the config must not
+    # consume the budget, and prune must drop them at once.
+    cfg = make_config(tmp_path, channels=[{"id": "c1", "name": "team-queue"},
+                                          {"id": "c2", "name": "other"}],
+                      thread_sweep_per_poll=1)
+    src = FakeSource()
+    src.push("c1", "seed1")
+    src.push("c2", "seed2")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # baseline both
+    src.push("c1", "a")
+    b = src.push("c2", "b")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # both queued + registered
+    # Baseline b (budget 1 sweeps one thread per poll; wait until it lands —
+    # a reply pushed before the first sweep fetch is baselined by design,
+    # since the worker reads the thread when it handles the parent).
+    for _ in range(6):
+        if threads_state(cfg)["c2"].get(b["id"], {}).get("last_reply") is not None:
+            break
+        run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert threads_state(cfg)["c2"][b["id"]]["last_reply"] is not None
+    cfg2 = make_config(tmp_path, channels=[{"id": "c2", "name": "other"}],
+                       thread_sweep_per_poll=1)
+    src.push_reply(b["id"], "reply b")
+    for _ in range(6):
+        run(cfg2, src, max_polls=1, sleep=lambda s: None)
+        if "reply b" in [x["text"] for x in queue_lines(cfg2)]:
+            break
+    assert "reply b" in [x["text"] for x in queue_lines(cfg2)]
+    assert "c1" not in (threads_state(cfg2) or {})
+
+
+class PoisonIsNewSource(FakeSource):
+    """Adapter whose is_new raises on one reply: the sweep must skip that
+    thread with a warn, not fail the poll (review S4)."""
+
+    def is_new(self, item, since):
+        if item.get("text") == "bad":
+            raise ValueError("poison reply")
+        return super().is_new(item, since)
+
+
+def test_thread_poison_reply_skips_thread_not_poll(tmp_path):
+    cfg = make_config(tmp_path)
+    src = PoisonIsNewSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parent = src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    src.push_reply(parent["id"], "bad")
+    src.push_reply(parent["id"], "good")
+    src.push("c1", "later")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # poll must succeed
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # no duplicates either
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "later"]
+
+
+def test_iso_to_epoch_converts_offsets():
+    from daemon import _iso_to_epoch
+    assert _iso_to_epoch("2026-12-06T16:02:34+05:00") == \
+        _iso_to_epoch("2026-12-06T11:02:34+00:00")
+    assert _iso_to_epoch("not a date") == 0.0

@@ -49,6 +49,9 @@ class HttpJsonSource:
         # returns the whole thread, so a reply already queued must not
         # count as new. (The channel loop is unaffected — fetch already
         # filters by `since` there.)
+        # Cursor comparison is lexicographic: correct for fixed-width
+        # cursors like Slack ts; adapt it to your source's cursor ordering
+        # (variable-length numeric ids do not order lexicographically).
         if since is not None and str(item["id"]) <= since:
             return False
         return item.get("author_id") != self.self_id

@@ -149,7 +149,9 @@ export interface Source {
    *  baselines from them and queues none). Throw SourceError on failure. */
   fetch(channel: Channel, since: string | undefined): Promise<Item[]>;
   /** Which items count as queue items. Filter the bot's own items and any
-   *  system items. */
+   *  system items, and filter by `since` (the thread sweep relies on it:
+   *  `fetchThread` returns the whole thread, so a reply already queued
+   *  must not count as new). */
   isNew(item: Item, since: string | undefined): boolean;
   /** The cursor value that marks this item as seen. */
   cursorOf(item: Item): string;
@@ -158,10 +160,12 @@ export interface Source {
   toQueueItem(channel: Channel, item: Item): Item;
   /** Replies to one parent item, newest first, parent excluded (the adapter
    *  strips it - e.g. Slack conversations.replies returns the parent too;
-   *  drop the message whose cursor is the parent cursor). Optional: the
-   *  daemon only calls this when the adapter defines it. Throw SourceError
-   *  on failure; the daemon skips a failed thread and treats a 401 as a
-   *  credential-wide failure, so it exits. */
+   *  drop the message whose cursor is the parent cursor). Newest-first
+   *  order is load-bearing: the baseline takes replies[0] as the newest
+   *  cursor. Optional: the daemon only calls this when the adapter defines
+   *  it. Throw SourceError on failure (auth as status 401); the daemon
+   *  skips a failed thread and treats a 401 as a credential-wide failure,
+   *  so it exits. */
   fetchThread?(channel: Channel, parentCursor: string): Promise<Item[]>;
 }
 
@@ -510,7 +514,14 @@ function registerParents(source: Source, channel: Channel, items: Item[], thread
 function pruneThreads(c: Config, threads: Threads): void {
   const now = Date.now();
   const retentionMs = c.threadRetentionDays * 86400 * 1000;
+  const known = new Set(c.channels.map((ch) => ch.id));
   for (const chId of Object.keys(threads)) {
+    if (!known.has(chId)) {
+      // Channel left the config: its threads are dead, not merely quiet —
+      // drop them now instead of waiting out retention.
+      delete threads[chId];
+      continue;
+    }
     const parents = threads[chId];
     for (const parent of Object.keys(parents)) {
       if (now - isoToEpoch(parents[parent].last_activity) > retentionMs) delete parents[parent];
@@ -539,45 +550,65 @@ async function sweepThreads(c: Config, source: Source, threads: Threads, dryRun:
     return { queued: 0, credentialError: null };
   }
   const channels = new Map(c.channels.map((ch) => [ch.id, ch]));
+  // Only configured channels are candidates: entries for a channel that
+  // left the config never succeed, so slicing before this filter would
+  // let them wedge the budget forever (they sort first and never move).
   const candidates = Object.entries(threads).flatMap(([chId, ps]) =>
-    Object.entries(ps).map(([parent, e]) => [e.last_checked, chId, parent] as [string, string, string]));
+    channels.has(chId)
+      ? Object.entries(ps).map(([parent, e]) => [e.last_checked, chId, parent] as [string, string, string])
+      : []);
   candidates.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   let queued = 0;
   const now = new Date().toISOString();
   for (const [, chId, parent] of candidates.slice(0, budget)) {
-    const ch = channels.get(chId);
-    if (!ch) continue; // channel left the config; skipped, pruned by retention
+    const ch = channels.get(chId)!;
     const entry = threads[chId][parent];
     let replies: Item[];
     try {
       replies = await source.fetchThread!(ch, parent);
     } catch (e) {
       if (isCredentialError(e)) return { queued, credentialError: e };
+      // Stamp the check so a permanently failing thread rotates to the
+      // back instead of wedging the budget forever.
+      entry.last_checked = now;
       log("warn", "thread_failed", { channel: ch.name, parent, error: errMsg(e).slice(0, 500), status: errStatus(e) });
       continue;
     }
     if (!Array.isArray(replies)) {
+      entry.last_checked = now;
       log("warn", "thread_failed", { channel: ch.name, parent, error: "unexpected non-array response" });
       continue;
     }
     entry.last_checked = now;
-    const lastReply = entry.last_reply;
-    if (lastReply === null) {
-      // First fetch baselines: record the newest reply cursor, queue
-      // nothing. The worker reads the thread when it handles the parent,
-      // so these replies are already visible to it.
-      entry.last_reply = replies.length > 0 ? source.cursorOf(replies[0]) : parent;
-      log("info", "thread_baseline", { channel: ch.name, parent, seen: replies.length });
+    try {
+      const lastReply = entry.last_reply;
+      if (lastReply === null) {
+        // First fetch baselines: record the newest reply cursor, queue
+        // nothing. The parent itself is excluded first: an adapter that
+        // returns it (Slack's conversations.replies does) would otherwise
+        // baseline to the parent's cursor and re-queue the thread's
+        // history as new work.
+        const nonParent = replies.filter((r) => source.cursorOf(r) !== parent);
+        entry.last_reply = nonParent.length > 0 ? source.cursorOf(nonParent[0]) : parent;
+        // Baseline counts as activity, so the thread is not pruned/evicted
+        // in the same poll it was first observed.
+        entry.last_activity = now;
+        log("info", "thread_baseline", { channel: ch.name, parent, seen: replies.length });
+        continue;
+      }
+      // Source returns newest-first; queue oldest-first.
+      const fresh = replies.filter((r) => source.cursorOf(r) !== parent && source.isNew(r, lastReply)).reverse();
+      if (fresh.length > 0) {
+        appendQueue(c, fresh.map((i) => JSON.stringify(source.toQueueItem(ch, i))));
+        queued += fresh.length;
+        entry.last_reply = source.cursorOf(fresh[fresh.length - 1]);
+        entry.last_activity = now;
+        log("info", "thread_queued", { channel: ch.name, parent, count: fresh.length });
+      }
+    } catch (e) { // a poison reply or stuck queue must not kill the poll
+      if (isCredentialError(e)) return { queued, credentialError: e };
+      log("warn", "thread_failed", { channel: ch.name, parent, error: errMsg(e).slice(0, 500), status: errStatus(e) });
       continue;
-    }
-    // Source returns newest-first; queue oldest-first.
-    const fresh = replies.filter((r) => source.cursorOf(r) !== parent && source.isNew(r, lastReply)).reverse();
-    if (fresh.length > 0) {
-      appendQueue(c, fresh.map((i) => JSON.stringify(source.toQueueItem(ch, i))));
-      queued += fresh.length;
-      entry.last_reply = source.cursorOf(fresh[fresh.length - 1]);
-      entry.last_activity = now;
-      log("info", "thread_queued", { channel: ch.name, parent, count: fresh.length });
     }
   }
   pruneThreads(c, threads);
@@ -652,8 +683,11 @@ async function pollOnce(c: Config, source: Source, lastSeen: LastSeen, dryRun: b
       log("warn", "channel_failed", { channel: ch.name, error: errMsg(e).slice(0, 500), status: errStatus(e) });
     }
   }
-  if (sweepOn) {
-    // threads is defined here: sweepOn requires it (see above).
+  if (sweepOn && failedChannels < c.channels.length) {
+    // Skip the sweep on an all-channels-failed cycle: the cycle saves no
+    // state, so replies queued here would re-queue on the next poll.
+    // (Python aborts poll_once on the first channel failure, so it never
+    // reaches the sweep on such a cycle either.)
     const swept = await sweepThreads(c, source, threads!, dryRun);
     queued += swept.queued;
     if (swept.credentialError) credentialError = swept.credentialError;
