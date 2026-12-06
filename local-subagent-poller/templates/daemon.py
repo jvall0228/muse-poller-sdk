@@ -184,8 +184,9 @@ class Source(Protocol):
         ...
 
     def fetch_thread(self, channel: Channel, parent_cursor: str) -> list[Item]:
-        """Replies to one parent item, newest first, parent included first
-        (the shape a thread read returns - e.g. Slack conversations.replies).
+        """Replies to one parent item, newest first, parent excluded (the
+        adapter strips it - e.g. Slack conversations.replies returns the
+        parent too; drop the message whose cursor is the parent cursor).
         Optional: the daemon only calls this when the adapter defines it.
         Raise SourceError on failure; the daemon skips a failed thread and
         re-raises a 401 so it exits."""
@@ -457,6 +458,13 @@ def _iso_to_epoch(s: Any) -> float:
         return 0.0  # unparseable: treat as ancient, so pruning drops it
 
 
+def _now_us() -> str:
+    # Microsecond ISO timestamps: the sweep orders threads by last_checked,
+    # and second-resolution stamps tie when polls run inside one second
+    # (notably in tests), collapsing the round-robin to insertion order.
+    return datetime.now(timezone.utc).isoformat()
+
+
 def load_threads(path: str) -> Threads:
     try:
         with open(path) as f:
@@ -506,7 +514,7 @@ def _register_parents(source: Source, channel: Channel, items: list[Item],
     # cannot be the registration test. Registration is idempotent, so a poll
     # that fails before the state is saved simply re-registers the same
     # parents next poll.
-    now = _now()
+    now = _now_us()
     chan = threads.setdefault(channel.id, {})
     for item in items:
         parent = source.cursor_of(item)
@@ -552,7 +560,7 @@ def _sweep_threads(config: Config, source: Source, threads: Threads) -> int:
          for ch_id, ps in threads.items() for parent, e in ps.items()),
         key=lambda t: t[0])
     queued = 0
-    now = _now()
+    now = _now_us()
     for _, ch_id, parent in candidates[:budget]:
         ch = channels.get(ch_id)
         if ch is None:
