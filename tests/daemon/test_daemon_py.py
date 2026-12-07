@@ -472,9 +472,9 @@ class ParentLeakingSource(FakeSource):
     """Hostile adapter: fetch_thread returns the parent itself (violating
     the contract). The daemon must skip it, not queue the parent again."""
 
-    def fetch_thread(self, channel, parent_cursor):
+    def fetch_thread(self, channel, parent_cursor, since):
         parent = next(i for i in self.items[channel.id] if i["id"] == parent_cursor)
-        return [parent] + super().fetch_thread(channel, parent_cursor)
+        return [parent] + super().fetch_thread(channel, parent_cursor, since)
 
 
 def test_thread_parent_returned_by_fetch_is_skipped(tmp_path):

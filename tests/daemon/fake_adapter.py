@@ -23,12 +23,25 @@ class FakeSource:
         self.items.setdefault(channel_id, []).append(item)
         return item
 
-    def push_reply(self, parent_id: str, text: str, author: str = "alice") -> dict[str, Any]:
+    def push_reply(self, parent_id: str, text: str, author: str = "alice",
+                   thread_ts: str | None = None) -> dict[str, Any]:
         self._seq += 1
         reply = {"id": str(self._seq), "author_id": author, "text": text,
-                 "thread_ts": parent_id}
+                 "thread_ts": parent_id if thread_ts is None else thread_ts}
         self.threads.setdefault(parent_id, []).append(reply)
         return reply
+
+    def push_broadcast(self, channel_id: str, parent_id: str, text: str,
+                       author: str = "alice") -> dict[str, Any]:
+        """A thread_broadcast echo: the same message in the channel's
+        history AND in the parent's thread (Slack echoes a broadcast reply
+        to the channel). One dict object in both lists, like the real thing."""
+        self._seq += 1
+        msg = {"id": str(self._seq), "author_id": author, "text": text,
+               "thread_ts": parent_id, "subtype": "thread_broadcast"}
+        self.items.setdefault(channel_id, []).append(msg)
+        self.threads.setdefault(parent_id, []).append(msg)
+        return msg
 
     def fail(self, channel_id: str, status: int | None, message: str = "boom") -> None:
         self.errors[channel_id] = SourceError(message, status=status)
@@ -48,6 +61,10 @@ class FakeSource:
         if channel.id in self.errors:
             raise self.errors[channel.id]
         items = self.items.get(channel.id, [])
+        # A thread_broadcast echo is a thread reply, not a top-level item:
+        # history drops it, so it is never queued top-level or registered
+        # as its own parent. The sweep delivers it as a reply of its parent.
+        items = [i for i in items if i.get("subtype") != "thread_broadcast"]
         if since is not None:
             items = [i for i in items if int(i["id"]) > int(since)]
         else:
@@ -58,6 +75,11 @@ class FakeSource:
         # The sweep relies on this filtering by `since`: fetch_thread returns
         # the whole thread, so a reply already queued must not count as new.
         if since is not None and int(item["id"]) <= int(since):
+            return False
+        # A thread_broadcast IS a genuine reply (the sweep must deliver it);
+        # any other subtype is a system message, never new work.
+        sub = item.get("subtype")
+        if sub is not None and sub != "thread_broadcast":
             return False
         return item["author_id"] != self.self_id
 
@@ -71,12 +93,18 @@ class FakeSource:
             q["thread_ts"] = item["thread_ts"]
         return q
 
-    def fetch_thread(self, channel: Channel, parent_cursor: str) -> list[dict[str, Any]]:
-        self.thread_calls.append(parent_cursor)
+    def fetch_thread(self, channel: Channel, parent_cursor: str,
+                     since: str | None) -> list[dict[str, Any]]:
+        self.thread_calls.append((parent_cursor, since))
         if parent_cursor in self.thread_errors:
             raise self.thread_errors[parent_cursor]
-        # Replies newest-first, parent excluded (the contract).
-        return list(reversed(self.threads.get(parent_cursor, [])))
+        # All replies newer than `since`, newest-first, parent excluded
+        # (the contract). Keep only true thread replies: a reply whose
+        # thread_ts is not this parent belongs to another thread.
+        out = [r for r in self.threads.get(parent_cursor, [])
+               if r.get("thread_ts", parent_cursor) == parent_cursor
+               and int(r["id"]) > int(since)]
+        return list(reversed(out))
 
 
 def make_source(config: Config) -> FakeSource:
