@@ -479,9 +479,9 @@ test("thread sweep budget round-robin", async () => {
 class ParentLeakingSource extends FakeSource {
   // Hostile adapter: fetchThread returns the parent itself (violating the
   // contract). The daemon must skip it, not queue the parent again.
-  override async fetchThread(channel: daemon.Channel, parentCursor: string): Promise<daemon.Item[]> {
+  override async fetchThread(channel: daemon.Channel, parentCursor: string, since: string): Promise<daemon.Item[]> {
     const parent = (this.items[channel.id] ?? []).find((i) => String(i.id) === parentCursor)!;
-    return [parent, ...(await super.fetchThread(channel, parentCursor))];
+    return [parent, ...(await super.fetchThread(channel, parentCursor, since))];
   }
 }
 
@@ -519,9 +519,9 @@ test("thread corrupt state starts empty, never re-queues", async () => {
 class ParentLeakingSourceTS extends FakeSource {
   // Hostile adapter: fetchThread returns the parent itself (violating the
   // contract). The daemon must skip it, not queue the parent again.
-  override async fetchThread(channel: daemon.Channel, parentCursor: string): Promise<daemon.Item[]> {
+  override async fetchThread(channel: daemon.Channel, parentCursor: string, since: string): Promise<daemon.Item[]> {
     const parent = (this.items[channel.id] ?? []).find((i) => String(i.id) === parentCursor)!;
-    return [parent, ...(await super.fetchThread(channel, parentCursor))];
+    return [parent, ...(await super.fetchThread(channel, parentCursor, since))];
   }
 }
 

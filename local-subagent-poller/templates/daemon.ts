@@ -45,7 +45,9 @@
 //                        size the budget so the typical cycle stays under
 //                        poll_secs.
 //   thread_retention_days optional, default 7: a tracked thread with no new
-//                        replies for this long is forgotten (pruned).
+//                        replies for this long is forgotten (pruned); a prune
+//                        logs a warn with counts, so a too-short retention is
+//                        visible instead of discovered from a missed reply.
 //   max_tracked_threads optional, default 100: cap on tracked parents
 //                        across all channels; the oldest-quiet threads go
 //                        first.
@@ -158,15 +160,26 @@ export interface Source {
   /** The JSONL line per item. Include every field the worker's decision
    *  rules need (who it is for, channel, author, timestamp). */
   toQueueItem(channel: Channel, item: Item): Item;
-  /** Replies to one parent item, newest first, parent excluded (the adapter
-   *  strips it - e.g. Slack conversations.replies returns the parent too;
-   *  drop the message whose cursor is the parent cursor). Newest-first
-   *  order is load-bearing: the baseline takes replies[0] as the newest
-   *  cursor. Optional: the daemon only calls this when the adapter defines
-   *  it. Throw SourceError on failure (auth as status 401); the daemon
-   *  skips a failed thread and treats a 401 as a credential-wide failure,
-   *  so it exits. */
-  fetchThread?(channel: Channel, parentCursor: string): Promise<Item[]>;
+  /** All replies to one parent newer than `since`, newest first, parent
+   *  excluded (the adapter strips it - e.g. Slack conversations.replies
+   *  returns the parent too; drop the message whose cursor is the parent
+   *  cursor). `since` is always a cursor: the parent's `last_reply`, or
+   *  the parent cursor itself for a parent not yet baselined. The adapter
+   *  pages internally (e.g. `oldest=since`) until it has every reply
+   *  newer than `since`: one page stops delivering once a thread passes
+   *  a page, and the daemon advances `last_reply` past everything
+   *  returned, so a partial page would lose replies. Newest-first order
+   *  and `since` filtering are load-bearing: the baseline takes
+   *  replies[0] as the newest cursor, and the sweep re-queues history
+   *  if `since` is ignored. Keep only true thread replies (whose
+   *  thread cursor is the parent) - a `thread_broadcast` echo must never
+   *  be registered as its own parent, and its replies must not queue
+   *  twice. Optional: the daemon only calls this when the adapter defines
+   *  it. Throw SourceError on failure (auth as status 401, a deleted
+   *  parent as status 404 - the daemon drops it); the daemon skips a
+   *  failed thread and treats a 401 as a credential-wide failure, so it
+   *  exits. */
+  fetchThread?(channel: Channel, parentCursor: string, since: string): Promise<Item[]>;
 }
 
 // --------------------------------------------------------------------------
@@ -424,6 +437,14 @@ function isCredentialError(e: unknown): boolean {
   return (e as { status?: unknown } | null)?.status === 401;
 }
 
+// A deleted thread parent: the adapter maps its source's not-found signal
+// to status 404 (Slack `thread_not_found`, the gateway's `thread_not_found`
+// tool error). The daemon drops the parent instead of warning about it on
+// every rotation until retention prunes it.
+function isNotFoundError(e: unknown): boolean {
+  return (e as { status?: unknown } | null)?.status === 404;
+}
+
 export function isAuthError(e: unknown): boolean {
   // Add 403 only where the source documents it as an auth failure; many APIs
   // use 403 for rate limits or for missing access to one channel, which must
@@ -454,14 +475,22 @@ function isoToEpoch(s: unknown): number {
   return Number.isFinite(t) ? t : 0; // unparseable: treat as ancient, so pruning drops it
 }
 
-function loadThreads(c: Config): Threads {
+function loadThreads(c: Config): { threads: Threads; needsSeed: boolean } {
   try {
     const path = join(stateDir(c), THREADS_FILE);
-    if (!existsSync(path)) return {};
+    if (!existsSync(path)) return { threads: {}, needsSeed: true };
     const parsed = JSON.parse(readFileSync(path, "utf8"));
-    if (!parsed || typeof parsed !== "object") return {};
+    if (!parsed || typeof parsed !== "object") {
+      log("warn", "threads_state_unreadable",
+        { detail: "thread state has the wrong shape; starting empty" });
+      return { threads: {}, needsSeed: true };
+    }
     const chans = (parsed as Record<string, unknown>).channels;
-    if (!chans || typeof chans !== "object") return {};
+    if (!chans || typeof chans !== "object") {
+      log("warn", "threads_state_unreadable",
+        { detail: "thread state has the wrong shape; starting empty" });
+      return { threads: {}, needsSeed: true };
+    }
     const out: Threads = {};
     for (const [chId, parents] of Object.entries(chans as Record<string, unknown>)) {
       if (!parents || typeof parents !== "object") continue;
@@ -478,14 +507,16 @@ function loadThreads(c: Config): Threads {
       }
       if (Object.keys(entries).length > 0) out[chId] = entries;
     }
-    return out;
+    return { threads: out, needsSeed: false };
   } catch {
     // Corrupt state is logged, not silently re-baselined: starting empty
     // forgets the tracked threads (their later replies are missed until the
-    // parent is seen in a channel fetch again), it never re-queues.
+    // parent is seen in a channel fetch again), it never re-queues. The
+    // seed (run separately) re-registers the recent parents, so the loss
+    // is bounded to threads older than the seed's fetch window.
     log("warn", "threads_state_unreadable",
       { detail: "starting with empty thread state; tracked threads are forgotten" });
-    return {};
+    return { threads: {}, needsSeed: true };
   }
 }
 
@@ -494,19 +525,70 @@ function saveThreads(c: Config, threads: Threads): void {
   atomicWriteJson(join(stateDir(c), THREADS_FILE), { channels: threads });
 }
 
-function registerParents(source: Source, channel: Channel, items: Item[], threads: Threads): void {
+function saveThreadsBestEffort(c: Config, threads: Threads): void {
+  // The exit paths call this before giving up: thread state holds replies
+  // already appended to the queue, and losing it re-queues them. A failed
+  // save must not mask the exit, so it warns instead of throwing.
+  try {
+    saveThreads(c, threads);
+  } catch (e) {
+    log("warn", "thread_save_failed", { error: errMsg(e).slice(0, 500) });
+  }
+}
+
+async function seedThreads(c: Config, source: Source, threads: Threads): Promise<number> {
+  // One-time upgrade seed, run when `threads.json` was missing or
+  // unreadable. Fetches each channel's recent history (`since` undefined)
+  // and registers those parents in baseline mode (`last_reply` null):
+  // their existing replies are history, not new work - the parent itself
+  // is already past the channel cursor, so the worker would never see them
+  // otherwise. Returns parents registered. Best-effort per channel: a
+  // non-auth failure warns and moves on (the poll loop still runs); a 401
+  // propagates so run() exits cleanly instead of polling on a dead
+  // credential.
+  let seeded = 0;
+  for (const ch of c.channels) {
+    let items: Item[];
+    try {
+      items = await source.fetch(ch, undefined);
+    } catch (e) {
+      if (isCredentialError(e)) throw e;
+      log("warn", "thread_seed_failed", { channel: ch.name, error: errMsg(e).slice(0, 500), status: errStatus(e) });
+      continue;
+    }
+    if (!Array.isArray(items)) {
+      log("warn", "thread_seed_failed", { channel: ch.name, error: "unexpected non-array response" });
+      continue;
+    }
+    const before = Object.keys(threads[ch.id] ?? {}).length;
+    registerParents(source, ch, items, threads, false);
+    seeded += Object.keys(threads[ch.id] ?? {}).length - before;
+  }
+  log("info", "thread_seed", { seeded });
+  return seeded;
+}
+
+function registerParents(source: Source, channel: Channel, items: Item[], threads: Threads, live: boolean): void {
   // Every fetched item becomes a tracked thread parent - a parent that has
   // no replies yet can gain its first one at any time, and the daemon never
   // sees it again once it passes the channel cursor, so "has replies now"
   // cannot be the registration test. Registration is idempotent, so a poll
   // that fails before the state is saved simply re-registers the same
   // parents next poll.
+  //
+  // `live` is true when the items came from a live fetch (`since` set):
+  // the parent starts at its own cursor, so its first sweep queues every
+  // reply - duplicates beat misses, and the worker reads the thread first
+  // and skips work already handled. `live` is false for history (a
+  // baseline poll, `since` undefined) and for the upgrade seed: the parent
+  // baselines (`last_reply` null), so its first sweep records the newest
+  // reply cursor and queues nothing.
   const now = new Date().toISOString();
   const chan = (threads[channel.id] ??= {});
   for (const item of items) {
     const parent = source.cursorOf(item);
     if (!(parent in chan)) {
-      chan[parent] = { last_reply: null, last_checked: "", last_activity: now };
+      chan[parent] = { last_reply: live ? parent : null, last_checked: "", last_activity: now };
     }
   }
 }
@@ -515,16 +597,23 @@ function pruneThreads(c: Config, threads: Threads): void {
   const now = Date.now();
   const retentionMs = c.threadRetentionDays * 86400 * 1000;
   const known = new Set(c.channels.map((ch) => ch.id));
+  let prunedRetention = 0;
+  let prunedCap = 0;
+  let droppedChannels = 0;
   for (const chId of Object.keys(threads)) {
     if (!known.has(chId)) {
       // Channel left the config: its threads are dead, not merely quiet —
       // drop them now instead of waiting out retention.
+      droppedChannels++;
       delete threads[chId];
       continue;
     }
     const parents = threads[chId];
     for (const parent of Object.keys(parents)) {
-      if (now - isoToEpoch(parents[parent].last_activity) > retentionMs) delete parents[parent];
+      if (now - isoToEpoch(parents[parent].last_activity) > retentionMs) {
+        prunedRetention++;
+        delete parents[parent];
+      }
     }
     if (Object.keys(parents).length === 0) delete threads[chId];
   }
@@ -534,9 +623,19 @@ function pruneThreads(c: Config, threads: Threads): void {
       Object.entries(ps).map(([parent, e]) => [e.last_activity, chId, parent] as [string, string, string]));
     flat.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
     for (const [, chId, parent] of flat.slice(0, total - c.maxTrackedThreads)) {
+      prunedCap++;
       delete threads[chId][parent];
       if (Object.keys(threads[chId]).length === 0) delete threads[chId];
     }
+  }
+  if (prunedRetention > 0 || prunedCap > 0 || droppedChannels > 0) {
+    // A prune is silent data loss if nobody notices: a quiet thread that
+    // gains a reply after this is never queued. Say so, with counts, so a
+    // too-short retention (or a wrongly removed channel) is visible in the
+    // logs instead of discovered from a missed reply.
+    log("warn", "threads_pruned", { retention: prunedRetention, cap: prunedCap,
+      removed_channels: droppedChannels,
+      remaining: Object.values(threads).reduce((n, ps) => n + Object.keys(ps).length, 0) });
   }
 }
 
@@ -563,11 +662,24 @@ async function sweepThreads(c: Config, source: Source, threads: Threads, dryRun:
   for (const [, chId, parent] of candidates.slice(0, budget)) {
     const ch = channels.get(chId)!;
     const entry = threads[chId][parent];
+    // `since` is the last reply already queued, or the parent cursor for
+    // a parent not yet baselined: the adapter returns every reply newer
+    // than it (paging internally), so a thread past one page still
+    // delivers its newest reply.
+    const since = entry.last_reply ?? parent;
     let replies: Item[];
     try {
-      replies = await source.fetchThread!(ch, parent);
+      replies = await source.fetchThread!(ch, parent, since);
     } catch (e) {
       if (isCredentialError(e)) return { queued, credentialError: e };
+      if (isNotFoundError(e)) {
+        // The parent was deleted: drop it now instead of warning about
+        // it on every rotation until retention prunes it.
+        delete threads[chId][parent];
+        if (Object.keys(threads[chId]).length === 0) delete threads[chId];
+        log("info", "thread_parent_gone", { channel: ch.name, parent });
+        continue;
+      }
       // Stamp the check so a permanently failing thread rotates to the
       // back instead of wedging the budget forever.
       entry.last_checked = now;
@@ -583,11 +695,13 @@ async function sweepThreads(c: Config, source: Source, threads: Threads, dryRun:
     try {
       const lastReply = entry.last_reply;
       if (lastReply === null) {
-        // First fetch baselines: record the newest reply cursor, queue
-        // nothing. The parent itself is excluded first: an adapter that
-        // returns it (Slack's conversations.replies does) would otherwise
-        // baseline to the parent's cursor and re-queue the thread's
-        // history as new work.
+        // First fetch baselines - history or seeded parents only: live
+        // parents start at their own cursor, so they never reach this
+        // branch. Record the newest reply cursor, queue nothing. The
+        // parent itself is excluded first: an adapter that returns it
+        // (Slack's conversations.replies does) would otherwise baseline
+        // to the parent's cursor and re-queue the thread's history as
+        // new work.
         const nonParent = replies.filter((r) => source.cursorOf(r) !== parent);
         entry.last_reply = nonParent.length > 0 ? source.cursorOf(nonParent[0]) : parent;
         // Baseline counts as activity, so the thread is not pruned/evicted
@@ -652,7 +766,7 @@ async function pollOnce(c: Config, source: Source, lastSeen: LastSeen, dryRun: b
         continue;
       }
       const newest = source.cursorOf(items[0]);
-      if (sweepOn && !dryRun) registerParents(source, ch, items, threads);
+      if (sweepOn && !dryRun) registerParents(source, ch, items, threads, after !== undefined);
       if (after === undefined) {
         // First sight of this channel: baseline only, queue nothing.
         if (!dryRun) next[ch.id] = newest;
@@ -714,7 +828,7 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
   if (opts.dryRun) {
     log("info", "dry_run", { detail: "one cycle, writing nothing" });
     const sweepOn = c.threadSweepPerPoll > 0 && threadCapable(source);
-    await pollOnce(c, source, loadLastSeen(c), true, sweepOn ? loadThreads(c) : undefined);
+    await pollOnce(c, source, loadLastSeen(c), true, sweepOn ? loadThreads(c).threads : undefined);
     log("info", "dry_run_done");
     return 0;
   }
@@ -727,7 +841,25 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
       stop_file: c.stopFileName, channels: c.channels.map((ch) => ch.name) });
     let lastSeen = loadLastSeen(c);
     const sweepOn = c.threadSweepPerPoll > 0 && threadCapable(source);
-    const threads: Threads = sweepOn ? loadThreads(c) : {};
+    let threads: Threads = {};
+    let needsSeed = false;
+    if (sweepOn) ({ threads, needsSeed } = loadThreads(c));
+    if (sweepOn && needsSeed) {
+      // Upgrade seed: threads.json was missing or unreadable, so parents
+      // posted before the sweep existed are invisible to the channel
+      // cursor. A failed seed must not create the file (the next start
+      // re-seeds), so save only if a parent registered.
+      try {
+        if (await seedThreads(c, source, threads) > 0) saveThreads(c, threads);
+      } catch (e) {
+        if (isCredentialError(e)) {
+          writeError(c, "auth", e);
+          log("error", "auth_error", { detail: "exiting - check the credential" });
+          return 1;
+        }
+        log("warn", "thread_seed_failed", { error: errMsg(e).slice(0, 500), status: errStatus(e) });
+      }
+    }
     let failures = 0;
     let polls = 0;
     const channelFailures: Record<string, number> = {};
@@ -744,6 +876,11 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
         // Exit at once only for a credential-wide failure (a 401 on any
         // channel) or when an auth error hit every channel in the cycle.
         if (res.credentialError || (res.authError && res.failedChannels === c.channels.length)) {
+          // Exiting with replies already appended but thread state still
+          // in memory: persist it first, or the restart re-queues them
+          // (at-least-once delivery means a duplicate, not a loss - but a
+          // clean exit need not pay it).
+          if (sweepOn) saveThreadsBestEffort(c, threads);
           writeError(c, "auth", res.credentialError ?? res.authError);
           log("error", "auth_error", { detail: "exiting - check the credential" });
           return 1;
@@ -772,6 +909,7 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
           log("warn", "poll_failed", { attempt: failures, max_failures: c.maxFailures, backoff_secs: backoffSecs,
             error: `all ${c.channels.length} channel(s) failed` });
           if (failures >= c.maxFailures) {
+            if (sweepOn) saveThreadsBestEffort(c, threads);
             writeError(c, "consecutive_failures", "all channels failed");
             log("error", "give_up", { failures });
             return 1;
@@ -791,11 +929,13 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
         log("warn", "poll_failed", { attempt: failures, max_failures: c.maxFailures, backoff_secs: backoffSecs,
           error: errMsg(e).slice(0, 500), status: errStatus(e) });
         if (isAuthError(e)) {
+          if (sweepOn) saveThreadsBestEffort(c, threads);
           writeError(c, "auth", e);
           log("error", "auth_error", { detail: "exiting - check the credential" });
           return 1;
         }
         if (failures >= c.maxFailures) {
+          if (sweepOn) saveThreadsBestEffort(c, threads);
           writeError(c, "consecutive_failures", e);
           log("error", "give_up", { failures });
           return 1;
