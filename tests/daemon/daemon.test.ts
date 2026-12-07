@@ -696,14 +696,14 @@ test("thread fetch receives since", async () => {
   await run1(c, src);
   const parent = src.push("c1", "task");
   await run1(c, src); // registered live
-  expect(src.threadCalls).toContainEqual([parent.id, parent.id]);
+  expect(src.threadCalls).toContainEqual([String(parent.id), String(parent.id)]);
   const first = src.pushReply(parent.id as string, "first");
   await run1(c, src);
   expect(queue(c).map((q) => q.text)).toEqual(["task", "first"]);
   await run1(c, src); // nothing new, no duplicate
   expect(queue(c)).toHaveLength(2);
   // The next sweep asks from the new last_reply, not from the beginning.
-  expect(src.threadCalls).toContainEqual([parent.id, first.id]);
+  expect(src.threadCalls).toContainEqual([String(parent.id), String(first.id)]);
 });
 
 test("thread pruning warns with counts", async () => {
