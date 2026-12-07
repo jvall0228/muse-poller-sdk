@@ -457,8 +457,8 @@ def test_thread_sweep_budget_round_robin(tmp_path):
     run(cfg, src, max_polls=1, sleep=lambda s: None)
     a = src.push("c1", "a")
     b = src.push("c1", "b")
-    run(cfg, src, max_polls=1, sleep=lambda s: None)  # both queued; one thread baselined
-    run(cfg, src, max_polls=1, sleep=lambda s: None)  # the other baselined
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # both queued; one thread swept
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # the other swept
     src.push_reply(a["id"], "reply a")
     src.push_reply(b["id"], "reply b")
     run(cfg, src, max_polls=1, sleep=lambda s: None)  # budget 1: the quiet seed thread
@@ -533,8 +533,8 @@ def test_thread_failing_thread_does_not_wedge_sweep(tmp_path):
     run(cfg, src, max_polls=1, sleep=lambda s: None)
     a = src.push("c1", "a")
     b = src.push("c1", "b")
-    run(cfg, src, max_polls=1, sleep=lambda s: None)  # both queued; one baselined
-    run(cfg, src, max_polls=1, sleep=lambda s: None)  # the other baselined
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # both queued; one swept
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # the other swept
     # Fail whichever of a/b was checked least recently (the one the sweep
     # would fetch first) and put the reply on the other.
     state = threads_state(cfg)["c1"]
@@ -562,9 +562,8 @@ def test_thread_removed_channel_does_not_wedge_sweep(tmp_path):
     src.push("c1", "a")
     b = src.push("c2", "b")
     run(cfg, src, max_polls=1, sleep=lambda s: None)  # both queued + registered
-    # Baseline b (budget 1 sweeps one thread per poll; wait until it lands —
-    # a reply pushed before the first sweep fetch is baselined by design,
-    # since the worker reads the thread when it handles the parent).
+    # b registers live (last_reply is set at registration), so a reply
+    # pushed before its first sweep fetch queues instead of baselining away.
     for _ in range(6):
         if threads_state(cfg)["c2"].get(b["id"], {}).get("last_reply") is not None:
             break
@@ -611,3 +610,213 @@ def test_iso_to_epoch_converts_offsets():
     assert _iso_to_epoch("2026-12-06T16:02:34+05:00") == \
         _iso_to_epoch("2026-12-06T11:02:34+00:00")
     assert _iso_to_epoch("not a date") == 0.0
+
+
+# --- Duet review round (PR #13, Dec 7) ---
+
+def test_thread_upgrade_seed_tracks_pre_upgrade_parents(tmp_path):
+    # Duet #2 (blocker): sweep off, post parent, upgrade with sweep on
+    # (threads.json missing), push a reply, 20 polls: the reply must queue.
+    cfg_off = make_config(tmp_path, thread_sweep_per_poll=0)
+    cfg_on = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg_off, src, max_polls=1, sleep=lambda s: None)  # baseline, sweep off
+    parent = src.push("c1", "pre-upgrade task")
+    run(cfg_off, src, max_polls=1, sleep=lambda s: None)  # queued, no threads.json
+    assert not os.path.exists(os.path.join(cfg_on.state_dir, "threads.json"))
+    run(cfg_on, src, max_polls=1, sleep=lambda s: None)  # upgrade: seed runs
+    assert os.path.exists(os.path.join(cfg_on.state_dir, "threads.json"))
+    src.push_reply(parent["id"], "upgrade-era reply")
+    for _ in range(20):
+        run(cfg_on, src, max_polls=1, sleep=lambda s: None)
+    assert "upgrade-era reply" in [x["text"] for x in queue_lines(cfg_on)]
+
+
+def test_thread_live_parent_queues_reply_waiting_a_poll(tmp_path):
+    # Duet #3: 4 parents in one poll (budget 3); the oldest waits a poll,
+    # and a reply landing before its first sweep must still queue.
+    cfg = make_config(tmp_path, thread_sweep_per_poll=3)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parents = [src.push("c1", f"task {i}") for i in range(4)]
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    src.push_reply(parents[0]["id"], "reply to oldest")
+    for _ in range(3):
+        run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert "reply to oldest" in [x["text"] for x in queue_lines(cfg)]
+
+
+def test_thread_fetch_receives_since(tmp_path):
+    # Duet #4: fetch_thread takes since (= last_reply); the daemon passes
+    # the parent cursor for a live parent and the advanced cursor after.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parent = src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # registered live
+    assert (parent["id"], parent["id"]) in src.thread_calls
+    first = src.push_reply(parent["id"], "first")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "first"]
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # nothing new, no duplicate
+    assert len(queue_lines(cfg)) == 2
+    # The next sweep asks from the new last_reply, not from the beginning.
+    assert (parent["id"], first["id"]) in src.thread_calls
+
+
+def test_thread_pruning_warns_with_counts(tmp_path, capsys):
+    # Duet #5: a prune must be visible, with counts, not silent.
+    from datetime import datetime, timedelta, timezone
+    cfg = make_config(tmp_path)
+    os.makedirs(cfg.state_dir)
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    now = datetime.now(timezone.utc).isoformat()
+    with open(os.path.join(cfg.state_dir, "threads.json"), "w") as f:
+        json.dump({"channels": {"c1": {
+            "1": {"last_reply": "1", "last_checked": old, "last_activity": old},
+            "2": {"last_reply": "2", "last_checked": now, "last_activity": now},
+        }}}, f)
+    run(cfg, FakeSource(), max_polls=1, sleep=lambda s: None)
+    assert set(threads_state(cfg)["c1"]) == {"2"}
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.strip()]
+    pruned = [e for e in events if e.get("event") == "threads_pruned"]
+    assert len(pruned) == 1
+    assert pruned[0]["retention"] == 1 and pruned[0]["remaining"] == 1
+
+
+def test_thread_401_exit_saves_threads_no_duplicate(tmp_path):
+    # Duet #6: threads.json is saved before the 401 exit, so a reply
+    # appended in that poll is not re-queued after the restart.
+    cfg = make_config(tmp_path, thread_sweep_per_poll=3)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    a = src.push("c1", "task A")
+    b = src.push("c1", "task B")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # both queued + tracked
+    reply = src.push_reply(a["id"], "reply A")
+    src.fail_thread(b["id"], 401, "token expired")
+    # Order the sweep so A is fetched before B raises: stamp A least-recently-checked.
+    p = os.path.join(cfg.state_dir, "threads.json")
+    state = read_json(p)
+    state["channels"]["c1"][a["id"]]["last_checked"] = "2026-01-01T00:00:00+00:00"
+    with open(p, "w") as f:
+        json.dump(state, f)
+    with pytest.raises(SystemExit) as ei:
+        run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert ei.value.code == 1
+    assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
+    assert [x["text"] for x in queue_lines(cfg)] == ["task A", "task B", "reply A"]
+    assert threads_state(cfg)["c1"][a["id"]]["last_reply"] == reply["id"]
+    src.recover_thread(b["id"])
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert [x["text"] for x in queue_lines(cfg)] == ["task A", "task B", "reply A"]
+
+
+def test_thread_fetch_404_drops_parent(tmp_path, capsys):
+    # Nice-to-have (b): a deleted parent is dropped on not-found instead of
+    # warning on every rotation until retention prunes it.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parent = src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    src.push_reply(parent["id"], "reply")
+    src.fail_thread(parent["id"], 404, "thread_not_found")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # poll succeeds; parent dropped
+    assert [x["text"] for x in queue_lines(cfg)] == ["task"]
+    assert parent["id"] not in (threads_state(cfg) or {}).get("c1", {})
+    assert not os.path.exists(os.path.join(cfg.state_dir, "error.json"))
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert any(e.get("event") == "thread_parent_gone" for e in events)
+    assert not any(e.get("event") == "thread_failed" for e in events)
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # no warn loop, nothing re-queued
+    assert [x["text"] for x in queue_lines(cfg)] == ["task"]
+
+
+def test_thread_broadcast_echo_queued_once(tmp_path):
+    # Duet #1: a thread_broadcast echo shows in history and in the thread;
+    # it must queue exactly once (via the sweep), never as a top-level item
+    # and never as its own parent.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parent = src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # task queued + registered
+    echo = src.push_broadcast("c1", parent["id"], "broadcast reply")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "broadcast reply"]
+    assert all(p != echo["id"] for p, _ in src.thread_calls)
+    assert threads_state(cfg)["c1"].get(echo["id"]) is None
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # no duplicate
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "broadcast reply"]
+
+
+def test_thread_stray_reply_not_queued(tmp_path):
+    # Duet #1: fetch_thread keeps only true thread replies (thread_ts is
+    # the parent); a reply belonging to another thread never queues.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parent = src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    src.push_reply(parent["id"], "stray", thread_ts="999")
+    src.push_reply(parent["id"], "genuine")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "genuine"]
+
+
+def test_thread_seed_on_corrupt_state_re_registers(tmp_path):
+    # Duet #2, corrupt variant: unreadable threads.json seeds anew, so a
+    # reply landing after the corrupt poll still queues.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    parent = src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # task queued + tracked
+    with open(os.path.join(cfg.state_dir, "threads.json"), "w") as f:
+        f.write("{not json")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # corrupt state seeds anew
+    src.push_reply(parent["id"], "after corruption")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert [x["text"] for x in queue_lines(cfg)] == ["task", "after corruption"]
+
+
+def test_thread_seed_failure_does_not_create_state(tmp_path, capsys):
+    # Duet #2, hostile input: a failed seed must not create threads.json,
+    # or the next start would never re-seed.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    src.fail("c1", 500)
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # seed fails, poll fails, no exit
+    assert not os.path.exists(os.path.join(cfg.state_dir, "threads.json"))
+    assert not os.path.exists(os.path.join(cfg.state_dir, "error.json"))
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert any(e.get("event") == "thread_seed_failed" for e in events)
+    src.recover("c1")
+    src.push("c1", "task")
+    run(cfg, src, max_polls=1, sleep=lambda s: None)  # next start re-seeds
+    assert os.path.exists(os.path.join(cfg.state_dir, "threads.json"))
+
+
+def test_thread_seed_401_exits(tmp_path, capsys):
+    # Duet #2, auth: a 401 during the seed exits cleanly like a poll 401 —
+    # and before any poll runs, so no poll_failed is logged.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    src.fail("c1", 401, "token expired")
+    with pytest.raises(SystemExit) as ei:
+        run(cfg, src, max_polls=1, sleep=lambda s: None)
+    assert ei.value.code == 1
+    assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert not any(e.get("event") == "poll_failed" for e in events)
