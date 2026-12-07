@@ -59,8 +59,8 @@ export class FakeSource implements Source {
     return [...items].reverse();
   }
   isNew(item: Item, since: string | undefined): boolean {
-    // The sweep relies on this filtering by `since`: fetchThread returns the
-    // whole thread, so a reply already queued must not count as new.
+    // The sweep relies on this filtering by `since`: fetchThread returns
+    // every reply newer than `since`, so a reply already queued must not count as new.
     if (since !== undefined && Number(item.id) <= Number(since)) return false;
     // A thread_broadcast IS a genuine reply (the sweep must deliver it);
     // any other subtype is a system message, never new work.

@@ -152,8 +152,8 @@ export interface Source {
   fetch(channel: Channel, since: string | undefined): Promise<Item[]>;
   /** Which items count as queue items. Filter the bot's own items and any
    *  system items, and filter by `since` (the thread sweep relies on it:
-   *  `fetchThread` returns the whole thread, so a reply already queued
-   *  must not count as new). */
+   *  `fetchThread` returns every reply newer than `since`, so a reply
+   *  already queued must not count as new). */
   isNew(item: Item, since: string | undefined): boolean;
   /** The cursor value that marks this item as seen. */
   cursorOf(item: Item): string;
@@ -163,8 +163,9 @@ export interface Source {
   /** All replies to one parent newer than `since`, newest first, parent
    *  excluded (the adapter strips it - e.g. Slack conversations.replies
    *  returns the parent too; drop the message whose cursor is the parent
-   *  cursor). `since` is always a cursor: the parent's `last_reply`, or
-   *  the parent cursor itself for a parent not yet baselined. The adapter
+   *  cursor). `since` is always a cursor: the parent's `last_reply` — the
+   *  parent cursor itself for a live parent (registered from a live
+   *  fetch) or a parent not yet baselined. The adapter
    *  pages internally (e.g. `oldest=since`) until it has every reply
    *  newer than `since`: one page stops delivering once a thread passes
    *  a page, and the daemon advances `last_reply` past everything

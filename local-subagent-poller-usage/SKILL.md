@@ -19,7 +19,7 @@ Both shapes have the same pieces; what each is and how it works is defined in `.
 | Queue, `.cursor`, `queue.lock`, archives | `~/hooks/state/<poller>/` (queue archives are `queue.<UTC timestamp>.jsonl`) |
 | Worker lock and alive file | `~/hooks/state/<poller>/worker.lock`, `worker-alive` |
 | Heartbeat and markers | `last-seen.json`, `error.json`, `channel-warning.json` in the state dir |
-| Thread sweep state | `threads.json` in the state dir — per-parent `last_reply` / `last_checked` / `last_activity`; present only when the adapter implements thread reads. Not a liveness signal: a stale `threads.json` with a fresh heartbeat is a quiet sweep, not a dead daemon. |
+| Thread sweep state | `threads.json` in the state dir — per-parent `last_reply` / `last_checked` / `last_activity`; present only when the adapter implements thread reads. Not a liveness signal: a stale `threads.json` with a fresh heartbeat is a quiet sweep, not a dead daemon. Deleting it re-seeds from channel history on the next start (those parents baseline — their existing replies are not queued). |
 | Worker stop file | `~/hooks/state/<poller>-worker-stop` — stops workers only; the daemon keeps polling |
 | Daemon stop file | `~/hooks/state/<poller>-stop` — stops the daemon; must equal `<state_root>/<stop_file_name>` in the daemon config and the registry's `stop_file` |
 | Watchdog | `~/hooks/scripts/daemon-watchdog.sh`, registered with `hooks.add` (60s poll); registry `~/hooks/state/daemon-registry.json` |

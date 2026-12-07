@@ -73,7 +73,7 @@ class FakeSource:
 
     def is_new(self, item: dict[str, Any], since: str | None) -> bool:
         # The sweep relies on this filtering by `since`: fetch_thread returns
-        # the whole thread, so a reply already queued must not count as new.
+        # every reply newer than `since`, so a reply already queued must not count as new.
         if since is not None and int(item["id"]) <= int(since):
             return False
         # A thread_broadcast IS a genuine reply (the sweep must deliver it);

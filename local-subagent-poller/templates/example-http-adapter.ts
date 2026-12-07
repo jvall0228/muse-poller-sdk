@@ -38,7 +38,7 @@ export function makeSource(config: Config): Source {
       return body as Item[];
     },
     // The thread sweep relies on this filtering by `since`: fetchThread
-    // returns the whole thread, so a reply already queued must not count
+    // returns every reply newer than `since`, so a reply already queued must not count
     // as new. (The channel loop is unaffected — fetch already filters by
     // `since` there.)
     // Cursor comparison is lexicographic: correct for fixed-width cursors

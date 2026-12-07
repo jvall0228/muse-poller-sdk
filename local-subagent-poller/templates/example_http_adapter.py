@@ -46,7 +46,7 @@ class HttpJsonSource:
 
     def is_new(self, item: dict[str, Any], since: str | None) -> bool:
         # The thread sweep relies on this filtering by `since`: fetch_thread
-        # returns the whole thread, so a reply already queued must not
+        # returns every reply newer than `since`, so a reply already queued must not
         # count as new. (The channel loop is unaffected — fetch already
         # filters by `since` there.)
         # Cursor comparison is lexicographic: correct for fixed-width

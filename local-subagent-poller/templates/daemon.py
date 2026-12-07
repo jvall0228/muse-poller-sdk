@@ -180,7 +180,7 @@ class Source(Protocol):
     def is_new(self, item: Item, since: str | None) -> bool:
         """Which items count as queue items. Filter the bot's own items and
         any system items, and filter by `since` (the thread sweep relies
-        on it: `fetch_thread` returns the whole thread, so a reply already
+        on it: `fetch_thread` returns every reply newer than `since`, so a reply already
         queued must not count as new). `ts > since` alone is unsafe: it
         queues the bot's own replies as new work."""
         ...
@@ -199,8 +199,9 @@ class Source(Protocol):
         """All replies to one parent newer than `since`, newest first, parent
         excluded (the adapter strips it - e.g. Slack conversations.replies
         returns the parent too; drop the message whose cursor is the parent
-        cursor). `since` is always a cursor: the parent's `last_reply`, or
-        the parent cursor itself for a parent not yet baselined. The adapter
+        cursor). `since` is always a cursor: the parent's `last_reply` — the
+        parent cursor itself for a live parent (registered from a live
+        fetch) or a parent not yet baselined. The adapter
         pages internally (e.g. `oldest=since`) until it has every reply
         newer than `since`: one page stops delivering once a thread passes
         a page, and the daemon advances `last_reply` past everything
@@ -613,10 +614,6 @@ def _register_parents(source: Source, channel: Channel, items: list[Item],
     # baseline poll, `since` None) and for the upgrade seed: the parent
     # baselines (`last_reply` None), so its first sweep records the newest
     # reply cursor and queues nothing.
-    # sees it again once it passes the channel cursor, so "has replies now"
-    # cannot be the registration test. Registration is idempotent, so a poll
-    # that fails before the state is saved simply re-registers the same
-    # parents next poll.
     now = _now_us()
     chan = threads.setdefault(channel.id, {})
     for item in items:
