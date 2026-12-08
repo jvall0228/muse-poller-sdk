@@ -531,7 +531,8 @@ const errStatus = (e: unknown) => (e as { status?: unknown } | null)?.status ?? 
 
 /** Scrub a 401 diagnostic value before it reaches the log: mask labeled
  *  credentials (`Bearer <token>`, `token=<...>`, `api-key: <...>`) and
- *  bare `hsurr:` surrogates and `xox?-` Slack tokens, and truncate.
+ *  bare `hsurr:` surrogates, `xox?-` Slack tokens and `xapp-` app-level
+ *  tokens, and truncate.
  *  This is redaction, not classification — auth is still decided
  *  on status alone. Any other bare credential shape still cannot be
  *  recognized here; adapters must not put raw credentials in the body
@@ -554,9 +555,10 @@ export function redactAuthValue(value: unknown): string | undefined {
   // the gateway client, an `xox?-` token from Slack), and no label
   // precedes it for the patterns above to catch. The xox set covers
   // bot (b), user (p), app (a), refresh (r), session (s) and
-  // enterprise (e) tokens.
+  // enterprise (e) tokens. Slack app-level tokens are `xapp-...`.
   s = s.replace(/hsurr:\S+/g, "<redacted>");
   s = s.replace(/\bxox[abprse]-[A-Za-z0-9-]+/g, "<redacted>");
+  s = s.replace(/\bxapp-[A-Za-z0-9-]+/g, "<redacted>");
   return s.slice(0, 500);
 }
 

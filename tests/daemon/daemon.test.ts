@@ -475,6 +475,7 @@ test("redactAuthValue masks bare surrogates and Slack tokens", () => {
   expect(daemon.redactAuthValue("token xoxb-123456789012-1234567890123-AbCdEfGh failed")).toBe("token <redacted> failed");
   expect(daemon.redactAuthValue("token xoxp-123456789012-1234567890123-AbCdEfGh failed")).toBe("token <redacted> failed");
   expect(daemon.redactAuthValue("token xoxe-123456789012-1234567890123-AbCdEfGh failed")).toBe("token <redacted> failed");
+  expect(daemon.redactAuthValue("app xapp-1-A09B1C2D3E4F5G6H7I8J9K0L failed")).toBe("app <redacted> failed");
   expect(daemon.redactAuthValue("x".repeat(600))!.length).toBe(500);
 });
 

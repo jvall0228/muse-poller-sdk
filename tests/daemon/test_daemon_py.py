@@ -266,6 +266,8 @@ def test_redact_auth_value():
         "token <redacted> failed"
     assert _redact_auth_value("token xoxe-123456789012-1234567890123-AbCdEfGh failed") == \
         "token <redacted> failed"
+    assert _redact_auth_value("app xapp-1-A09B1C2D3E4F5G6H7I8J9K0L failed") == \
+        "app <redacted> failed"
     assert len(_redact_auth_value("x" * 600)) == 500  # truncated
 
 

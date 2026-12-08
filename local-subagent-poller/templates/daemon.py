@@ -541,7 +541,8 @@ def is_auth_error(e: BaseException) -> bool:
 def _redact_auth_value(value: Any) -> str | None:
     """Scrub a 401 diagnostic value before it reaches the log: mask labeled
     credentials (`Bearer <token>`, `token=<...>`, `api-key: <...>`) and
-    bare `hsurr:` surrogates and `xox?-` Slack tokens, and truncate.
+    bare `hsurr:` surrogates, `xox?-` Slack tokens and `xapp-` app-level
+    tokens, and truncate.
     This is redaction, not classification — auth is still decided
     on status alone. Any other bare credential shape still cannot be
     recognized here; adapters must not put raw credentials in the body
@@ -565,9 +566,10 @@ def _redact_auth_value(value: Any) -> str | None:
     # the gateway client, an `xox?-` token from Slack), and no label
     # precedes it for the patterns above to catch. The xox set covers
     # bot (b), user (p), app (a), refresh (r), session (s) and
-    # enterprise (e) tokens.
+    # enterprise (e) tokens. Slack app-level tokens are `xapp-...`.
     s = re.sub(r"hsurr:\S+", "<redacted>", s)
     s = re.sub(r"\bxox[abprse]-[A-Za-z0-9-]+", "<redacted>", s)
+    s = re.sub(r"\bxapp-[A-Za-z0-9-]+", "<redacted>", s)
     return s[:500]
 
 
