@@ -4,7 +4,10 @@
 //   token_env  - name of the environment variable holding the bot token
 //   token_file - path to a file holding the bot token (takes precedence over
 //                token_env; re-read on refresh — the rotation path, since an
-//                env var cannot change under a running process)
+//                env var cannot change under a running process). Write it
+//                atomically (temp file, then rename): a refresh that reads
+//                an empty or partial file replaces the cached token and
+//                costs a ladder rung.
 //   self_id    - the bot's own user id (its lines are never queued)
 //
 // Token reuse: the token is read once at construction and reused for every
