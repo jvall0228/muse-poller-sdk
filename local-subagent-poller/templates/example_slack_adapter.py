@@ -29,9 +29,12 @@ Thread handling (the sweep contract - see `Source.fetch_thread`):
   thread must not leak its replies in here.
 - Errors are typed, never matched on message text by the daemon: Slack
   auth failures (`invalid_auth`, `token_revoked`, `account_inactive`)
-  raise `SourceError(status=401)` so the daemon exits; a deleted parent
+  raise `SourceError(status=401)` so the daemon retries them as transient
+  (exiting only after 3 consecutive 401s); a deleted parent
   (`thread_not_found`) or channel (`channel_not_found`) raises
   `SourceError(status=404)` so the daemon drops the parent.
+  On a 401 the error also carries the `WWW-Authenticate` header and the
+  response body, which the daemon logs (redacted) as the auth diagnostic.
 """
 import json
 import os
@@ -61,7 +64,20 @@ class SlackSource:
                 body = json.load(resp)
         except urllib.error.HTTPError as e:
             # Attach the HTTP status: the daemon decides auth on it, never on text.
-            raise SourceError(f"slack HTTP {e.code}", status=e.code) from e
+            # On a 401 the daemon also logs the WWW-Authenticate header and
+            # the response body (redacted there) — a flapping gateway's
+            # challenge is the diagnostic that tells a transient 401 from a
+            # dead token. Read the error body here; HTTPError is file-like.
+            try:
+                raw_body = e.read().decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001 - a failed error-body read must not mask the 401
+                raw_body = ""
+            www_auth = None
+            if e.headers is not None:
+                www_auth = e.headers.get("WWW-Authenticate")
+            raise SourceError(f"slack HTTP {e.code}", status=e.code,
+                              www_authenticate=www_auth or None,
+                              body=raw_body or None) from e
         except (urllib.error.URLError, TimeoutError) as e:
             raise SourceError(f"slack request failed: {e}") from e
         if not isinstance(body, dict):
@@ -78,7 +94,11 @@ class SlackSource:
                 status = 404
             elif err == "ratelimited":
                 status = 429
-            raise SourceError(f"slack {method}: {err}", status=status)
+            # On a 401, carry the raw JSON body: the daemon logs it (redacted)
+            # as the auth diagnostic. No headers exist on this path — Slack
+            # answers API errors as HTTP 200.
+            detail = {"body": json.dumps(body)} if status == 401 else {}
+            raise SourceError(f"slack {method}: {err}", status=status, **detail)
         return body
 
     def fetch(self, channel: Channel, since: str | None) -> list[dict[str, Any]]:

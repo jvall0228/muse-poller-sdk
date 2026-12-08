@@ -25,7 +25,21 @@ Config (JSON; all times in seconds):
                        call can never overlap the next cycle. The adapter
                        enforces it (it receives the config).
   max_failures         consecutive failed polls before giving up (error.json,
-                       exit non-zero). An auth error exits immediately.
+                       exit non-zero). A 401 is retried first: see
+                       auth_retry_backoff_secs / max_consecutive_auth_failures.
+  auth_retry_backoff_secs optional, default [15, 60, 180]: sleeps between
+                       consecutive 401 retries (floored by poll_secs, like
+                       the general backoff); the first 401 sleeps step 0.
+                       Each retry is a fresh source call, so an adapter
+                       that re-authenticates per call (a subprocess client,
+                       a fresh token fetch) gets a fresh auth attempt.
+  max_consecutive_auth_failures optional, default 3: consecutive 401s with
+                       no good poll between them before the daemon gives up
+                       (error.json kind "auth", exit non-zero). A good poll
+                       resets the count; other errors neither reset it nor
+                       count toward it (they have their own max_failures
+                       budget). A truly dead credential still surfaces —
+                       it just gets 3 fresh attempts first.
   channels             [{"id": ..., "name": ...}, ...] - at least one; each
                        has its own cursor
   adapter              dotted module path (imported), or a path ending in
@@ -78,7 +92,12 @@ non-zero exit so a 401 does not lose an advance it already made.
 Credentials: read the source token from the environment or a secrets store
 inside the adapter - never hard-code it, never commit it, keep it out of
 logs and queue lines. An expired or revoked credential raises a 401
-SourceError and the daemon exits non-zero rather than retrying forever.
+SourceError; the daemon retries it with a fresh auth attempt each time
+(backoff `auth_retry_backoff_secs`) and exits non-zero after
+`max_consecutive_auth_failures` consecutive 401s, so a dead credential
+still surfaces instead of retrying forever. A 401 is transient more often
+than it is fatal (a gateway flap, a token mid-rotation): the retry exists
+because the first 401 is usually not the credential's fault.
 
 Logs: one JSON object per line on stderr:
   {"ts": ISO-8601 UTC, "level": "info|warn|error", "event": "...", ...}
@@ -108,6 +127,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -117,14 +137,30 @@ from typing import Any, Protocol
 
 Item = dict[str, Any]
 
+# The 401 retry ladder (Duet spec, Dec 8): sleeps between consecutive 401
+# retries, floored by poll_secs. With the default max of 3 the daemon
+# sleeps 15s after the 1st 401, 60s after the 2nd, and exits on the 3rd —
+# the 180s rung applies only if max_consecutive_auth_failures is raised.
+# One place: parse_config defaults and the Config defaults below both read
+# these, and the docstring states them by name, not by value.
+DEFAULT_AUTH_RETRY_BACKOFF_SECS: list[float] = [15.0, 60.0, 180.0]
+DEFAULT_MAX_CONSECUTIVE_AUTH_FAILURES: int = 3
+
 
 class SourceError(Exception):
     """Raised by an adapter on a failed call. `status` is the HTTP-like
-    status (or None) so auth is decided on the status, not on message text."""
+    status (or None) so auth is decided on the status, not on message text.
+    `www_authenticate` and `body` carry the 401's diagnostic detail when the
+    adapter has it (the response's WWW-Authenticate header and body); the
+    daemon logs them redacted, so an adapter may pass the raw values here
+    but must never put a raw credential anywhere else."""
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None,
+                 www_authenticate: str | None = None, body: str | None = None):
         super().__init__(message)
         self.status = status
+        self.www_authenticate = www_authenticate
+        self.body = body
 
 
 class ConfigError(Exception):
@@ -156,6 +192,9 @@ class Config:
     thread_sweep_per_poll: int = 3
     thread_retention_days: float = 7.0
     max_tracked_threads: int = 100
+    auth_retry_backoff_secs: list[float] = field(
+        default_factory=lambda: list(DEFAULT_AUTH_RETRY_BACKOFF_SECS))
+    max_consecutive_auth_failures: int = DEFAULT_MAX_CONSECUTIVE_AUTH_FAILURES
     base_dir: str = "."
 
     @property
@@ -214,7 +253,11 @@ class Source(Protocol):
         twice. Optional: the daemon only calls this when the adapter
         defines it. Raise SourceError on failure (auth as status 401, a
         deleted parent as status 404 - the daemon drops it); the daemon
-        skips a failed thread and re-raises a 401 so it exits."""
+        skips a failed thread and re-raises a 401 so the daemon retries it
+        (exiting only after `max_consecutive_auth_failures` consecutive
+        401s). Attach the response's WWW-Authenticate header and body to
+        the SourceError when you have them — the daemon logs them redacted
+        so the next 401 can be diagnosed from the log alone."""
         ...
 
 
@@ -292,6 +335,15 @@ def parse_config(raw: Any, base_dir: str = ".") -> Config:
     sweep = _int(raw, "thread_sweep_per_poll", 0) if "thread_sweep_per_poll" in raw else 3
     retention = _number(raw, "thread_retention_days", 0.0) if "thread_retention_days" in raw else 7.0
     max_threads = _int(raw, "max_tracked_threads", 1) if "max_tracked_threads" in raw else 100
+    auth_steps = raw.get("auth_retry_backoff_secs", list(DEFAULT_AUTH_RETRY_BACKOFF_SECS))
+    if (not isinstance(auth_steps, list) or not auth_steps
+            or any(isinstance(s, bool) or not isinstance(s, (int, float))
+                   or not math.isfinite(s) or s <= 0 for s in auth_steps)):
+        raise ConfigError("config: auth_retry_backoff_secs must be a non-empty list of "
+                          "positive finite numbers")
+    auth_max = raw.get("max_consecutive_auth_failures", DEFAULT_MAX_CONSECUTIVE_AUTH_FAILURES)
+    if isinstance(auth_max, bool) or not isinstance(auth_max, int) or auth_max < 1:
+        raise ConfigError("config: max_consecutive_auth_failures must be an integer >= 1")
     return Config(
         name=name,
         state_dir_name=_plain_name(raw, "state_dir_name"),
@@ -310,6 +362,8 @@ def parse_config(raw: Any, base_dir: str = ".") -> Config:
         thread_sweep_per_poll=sweep,
         thread_retention_days=retention,
         max_tracked_threads=max_threads,
+        auth_retry_backoff_secs=[float(s) for s in auth_steps],
+        max_consecutive_auth_failures=auth_max,
         base_dir=base_dir,
     )
 
@@ -460,6 +514,58 @@ def is_auth_error(e: BaseException) -> bool:
     return getattr(e, "status", None) == 401
 
 
+def _redact_auth_value(value: Any) -> str | None:
+    """Scrub a 401 diagnostic value before it reaches the log: mask labeled
+    credentials (`Bearer <token>`, `token=<...>`, `api-key: <...>`) and
+    truncate. This is redaction, not classification — auth is still decided
+    on status alone. A bare token with no label cannot be recognized here;
+    adapters must not put raw credentials in the body field (the
+    SourceError docstring says so). Returns None for a missing value, so
+    callers can omit the field instead of logging null."""
+    if value is None:
+        return None
+    s = str(value)
+    # A Bearer credential is a long token (JWTs, API keys); a Bearer
+    # *challenge* (`Bearer realm="...", error="invalid_token"`) has only
+    # short words after it and must stay readable — it is the diagnosis.
+    s = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._\-~+/=]{16,}", r"\1<redacted>", s)
+    # A credential key (quoted or not, JSON or `k=v`) redacts its value
+    # whatever its length; the word boundary keeps `invalid_token` (a
+    # value, not a key) untouched.
+    s = re.sub(r"(?i)\b((?:api[-_]?key|access[_-]?token|token|secret)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;}]+",
+               r"\1<redacted>", s)
+    return s[:500]
+
+
+def auth_log_fields(e: BaseException, *, phase: str, attempt: int, max_attempts: int,
+                    backoff_secs: float, started_at: float, last_good_poll: float | None,
+                    clock: Callable[[], float]) -> dict[str, Any]:
+    """The fields every 401 log line carries (spec, Dec 8): status, the
+    WWW-Authenticate header and response body when the adapter supplied
+    them (redacted), daemon uptime, and seconds since the last good poll.
+    `phase` is "poll" or "seed" so a startup 401 does not read as a poll
+    failure. The caller logs these on the `poll_failed` event — that event
+    name is load-bearing: the watchdog treats a daemon as backing off
+    (not hung) only when its last log line is a `poll_failed`."""
+    fields: dict[str, Any] = {
+        "attempt": attempt,
+        "max_failures": max_attempts,
+        "backoff_secs": backoff_secs,
+        "error": _redact_auth_value(str(e)),
+        "status": getattr(e, "status", None),
+        "failure_kind": "auth",
+        "phase": phase,
+        "uptime_secs": round(clock() - started_at, 1),
+        "secs_since_last_good_poll": (
+            round(clock() - last_good_poll, 1) if last_good_poll is not None else None),
+    }
+    for key in ("www_authenticate", "body"):
+        value = _redact_auth_value(getattr(e, key, None))
+        if value is not None:
+            fields[key] = value
+    return fields
+
+
 def is_not_found_error(e: BaseException) -> bool:
     # A deleted thread parent: the adapter maps its source's not-found
     # signal to status 404 (Slack `thread_not_found`, the gateway's
@@ -575,8 +681,8 @@ def seed_threads(config: Config, source: Source, threads: Threads) -> int:
     already past the channel cursor, so the worker would never see them
     otherwise. Returns parents registered. Best-effort per channel: a
     non-auth failure warns and moves on (the poll loop still runs); a 401
-    propagates so run() exits cleanly instead of polling on a dead
-    credential."""
+    propagates so run() retries it under the auth budget instead of polling
+    on a dead credential."""
     seeded = 0
     for ch in config.channels:
         try:
@@ -669,7 +775,8 @@ def _sweep_threads(config: Config, source: Source, threads: Threads) -> int:
     """One sweep round: fetch up to thread_sweep_per_poll tracked threads and
     queue their new replies. Returns replies queued. A failed thread fetch is
     skipped (warn) and does not fail the poll; a 401 re-raises so the daemon
-    exits; a 404 drops the parent (it was deleted - warning about it on
+    retries it (exiting only after `max_consecutive_auth_failures`
+    consecutive 401s); a 404 drops the parent (it was deleted - warning about it on
     every rotation until retention prunes it helps nobody). Delivery is
     at-least-once: a parent from a live fetch starts at its own cursor, so
     its first sweep queues every reply; only history or seeded parents
@@ -814,7 +921,8 @@ def run(
     uniform: Callable[[float, float], float] = random.uniform,
 ) -> None:
     """The daemon loop. Returns on stop file or after max_polls; raises
-    SystemExit(1) on auth error, give-up or a held daemon lock."""
+    SystemExit(1) on persistent auth error (3 consecutive 401s by default),
+    give-up or a held daemon lock."""
     lock_fd = take_daemon_lock(config)
     try:
         error_file = os.path.join(config.state_dir, "error.json")
@@ -830,23 +938,48 @@ def run(
         needs_seed = False
         if sweep_on:
             threads, needs_seed = load_threads(os.path.join(config.state_dir, THREADS_FILE))
+        failures = 0
+        # Consecutive 401s with no good poll between them. A 401 is retried
+        # with a fresh auth attempt each time (each poll is a fresh source
+        # call); only a run of max_consecutive_auth_failures gives up.
+        # Separate from `failures`: other errors neither reset this count
+        # nor count toward it.
+        auth_failures = 0
+        polls = 0
+        started_at = clock()
+        last_good_poll: float | None = None
         if sweep_on and needs_seed:
             # Upgrade seed: threads.json was missing or unreadable, so
             # parents posted before the sweep existed are invisible to the
             # channel cursor. A failed seed must not create the file (the
             # next start re-seeds), so save only if a parent registered.
-            try:
-                if seed_threads(config, source, threads) > 0:
-                    save_threads(config, threads)
-            except Exception as e:  # noqa: BLE001 - seed auth exits, anything else warns
-                if is_auth_error(e):
-                    write_error(config, "auth", e)
-                    log("error", "auth_error", detail="exiting - check the credential")
-                    raise SystemExit(1) from None
-                log("warn", "thread_seed_failed", error=str(e)[:500],
-                    status=getattr(e, "status", None))
-        failures = 0
-        polls = 0
+            # A 401 here retries under the same budget as a poll 401: a
+            # gateway flap at startup is the same flap mid-run.
+            while True:
+                try:
+                    if seed_threads(config, source, threads) > 0:
+                        save_threads(config, threads)
+                    auth_failures = 0  # a clean seed proves the credential works
+                    break
+                except Exception as e:  # noqa: BLE001 - seed auth retries, anything else warns
+                    if is_auth_error(e):
+                        auth_failures += 1
+                        step = config.auth_retry_backoff_secs[
+                            min(auth_failures - 1, len(config.auth_retry_backoff_secs) - 1)]
+                        log("warn", "poll_failed", **auth_log_fields(
+                            e, phase="seed", attempt=auth_failures,
+                            max_attempts=config.max_consecutive_auth_failures,
+                            backoff_secs=step, started_at=started_at,
+                            last_good_poll=last_good_poll, clock=clock))
+                        if auth_failures >= config.max_consecutive_auth_failures:
+                            write_error(config, "auth", _redact_auth_value(str(e)))
+                            log("error", "auth_error", detail="exiting - check the credential")
+                            raise SystemExit(1) from None
+                        sleep(max(config.poll_secs, step))
+                        continue
+                    log("warn", "thread_seed_failed", error=str(e)[:500],
+                        status=getattr(e, "status", None))
+                    break
         while True:
             if os.path.exists(config.stop_file):
                 log("info", "stop", detail="stop file present")
@@ -860,32 +993,58 @@ def run(
                 if sweep_on:
                     save_threads(config, threads)
                 failures = 0
+                auth_failures = 0
+                last_good_poll = clock()
                 elapsed = clock() - start
                 log("info", "poll_ok", queued=queued, duration_ms=round(elapsed * 1000))
             except Exception as e:  # noqa: BLE001 - every adapter failure is handled here
-                failures += 1
                 elapsed = clock() - start
-                # First failure sleeps backoff_steps[0], not the cap.
-                backoff = config.backoff_steps_secs[min(failures - 1, len(config.backoff_steps_secs) - 1)]
-                log("warn", "poll_failed", attempt=failures, max_failures=config.max_failures,
-                    backoff_secs=backoff, error=str(e)[:500], status=getattr(e, "status", None))
-                if sweep_on and (is_auth_error(e) or failures >= config.max_failures):
-                    # Exiting with replies already appended but thread state
-                    # still in memory: persist it first, or the restart
-                    # re-queues them (at-least-once delivery means a
-                    # duplicate, not a loss - but a clean exit need not pay
-                    # it). A failed save warns and the exit proceeds.
-                    _save_threads_best_effort(config, threads)
                 if is_auth_error(e):
-                    # Permanent: retrying never helps. Mark and exit non-zero
-                    # so the liveness check notices.
-                    write_error(config, "auth", e)
-                    log("error", "auth_error", detail="exiting - check the credential")
-                    raise SystemExit(1) from None
-                if failures >= config.max_failures:
-                    write_error(config, "consecutive_failures", e)
-                    log("error", "give_up", failures=failures)
-                    raise SystemExit(1) from None
+                    # Transient until proven otherwise: a gateway flap or a
+                    # token mid-rotation 401s once and recovers. Retry with
+                    # a fresh auth attempt (the next poll is a fresh source
+                    # call); exit only after max_consecutive_auth_failures
+                    # in a row, so a truly dead credential still surfaces.
+                    # A 401 does not touch the general `failures` budget.
+                    auth_failures += 1
+                    # First 401 sleeps auth_retry_backoff_secs[0], not the cap.
+                    backoff = config.auth_retry_backoff_secs[
+                        min(auth_failures - 1, len(config.auth_retry_backoff_secs) - 1)]
+                    log("warn", "poll_failed", **auth_log_fields(
+                        e, phase="poll", attempt=auth_failures,
+                        max_attempts=config.max_consecutive_auth_failures,
+                        backoff_secs=backoff, started_at=started_at,
+                        last_good_poll=last_good_poll, clock=clock))
+                    if sweep_on:
+                        # Exiting — or retrying — with replies already
+                        # appended but thread state still in memory: persist
+                        # it first, or the restart re-queues them
+                        # (at-least-once delivery means a duplicate, not a
+                        # loss - but a clean exit need not pay it). A failed
+                        # save warns and the exit proceeds.
+                        _save_threads_best_effort(config, threads)
+                    if auth_failures >= config.max_consecutive_auth_failures:
+                        write_error(config, "auth", _redact_auth_value(str(e)))
+                        log("error", "auth_error", detail="exiting - check the credential")
+                        raise SystemExit(1) from None
+                else:
+                    failures += 1
+                    # First failure sleeps backoff_steps[0], not the cap.
+                    backoff = config.backoff_steps_secs[min(failures - 1, len(config.backoff_steps_secs) - 1)]
+                    log("warn", "poll_failed", attempt=failures, max_failures=config.max_failures,
+                        backoff_secs=backoff, error=str(e)[:500], status=getattr(e, "status", None))
+                    if sweep_on and failures >= config.max_failures:
+                        # Exiting with replies already appended but thread
+                        # state still in memory: persist it first, or the
+                        # restart re-queues them (at-least-once delivery
+                        # means a duplicate, not a loss - but a clean exit
+                        # need not pay it). A failed save warns and the
+                        # exit proceeds.
+                        _save_threads_best_effort(config, threads)
+                    if failures >= config.max_failures:
+                        write_error(config, "consecutive_failures", e)
+                        log("error", "give_up", failures=failures)
+                        raise SystemExit(1) from None
             if elapsed > config.slow_call_secs:
                 log("warn", "poll_slow", duration_ms=round(elapsed * 1000),
                     threshold_secs=config.slow_call_secs)

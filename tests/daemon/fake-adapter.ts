@@ -5,6 +5,7 @@ import type { Channel, Config, Item, Source } from "../../local-subagent-poller/
 export class FakeSource implements Source {
   items: Record<string, Item[]> = {}; // oldest first
   errors: Record<string, Error> = {}; // persistent until recovered
+  errorSeqs: Record<string, Error[]> = {}; // one per fetch, in order
   calls: Array<[string, string | undefined]> = [];
   threads: Record<string, Item[]> = {}; // parent id -> replies, oldest first
   threadErrors: Record<string, Error> = {}; // persistent until recovered
@@ -33,14 +34,22 @@ export class FakeSource implements Source {
     (this.threads[parentId] ??= []).push(msg);
     return msg;
   }
-  fail(channelId: string, status: number | undefined, message = "boom"): void {
-    this.errors[channelId] = new SourceError(message, status);
+  fail(channelId: string, status: number | undefined, message = "boom",
+    detail?: { wwwAuthenticate?: string; body?: string }): void {
+    this.errors[channelId] = new SourceError(message, status, detail?.wwwAuthenticate, detail?.body);
   }
   recover(channelId: string): void {
     delete this.errors[channelId];
   }
-  failThread(parentId: string, status: number | undefined, message = "boom"): void {
-    this.threadErrors[parentId] = new SourceError(message, status);
+  failSeq(channelId: string, statuses: Array<[number | undefined, string]>): void {
+    // Fail the next len(statuses) fetches of this channel with these
+    // (status, message) pairs, in order, then behave normally. For
+    // interleaved-error tests: a 401, then a 500, then a 401, ...
+    this.errorSeqs[channelId] = statuses.map(([s, m]) => new SourceError(m, s));
+  }
+  failThread(parentId: string, status: number | undefined, message = "boom",
+    detail?: { wwwAuthenticate?: string; body?: string }): void {
+    this.threadErrors[parentId] = new SourceError(message, status, detail?.wwwAuthenticate, detail?.body);
   }
   recoverThread(parentId: string): void {
     delete this.threadErrors[parentId];
@@ -48,6 +57,8 @@ export class FakeSource implements Source {
 
   async fetch(channel: Channel, since: string | undefined): Promise<Item[]> {
     this.calls.push([channel.id, since]);
+    const seq = this.errorSeqs[channel.id];
+    if (seq && seq.length > 0) throw seq.shift()!;
     const err = this.errors[channel.id];
     if (err) throw err;
     let items = this.items[channel.id] ?? [];

@@ -11,6 +11,7 @@ class FakeSource:
         self.self_id = self_id
         self.items: dict[str, list[dict[str, Any]]] = {}  # oldest first
         self.errors: dict[str, Exception] = {}  # persistent until cleared
+        self.error_seqs: dict[str, list[Exception]] = {}  # one per fetch, in order
         self.calls: list[tuple[str, str | None]] = []
         self.threads: dict[str, list[dict[str, Any]]] = {}  # parent id -> replies, oldest first
         self.thread_errors: dict[str, Exception] = {}  # persistent until cleared
@@ -43,14 +44,24 @@ class FakeSource:
         self.threads.setdefault(parent_id, []).append(msg)
         return msg
 
-    def fail(self, channel_id: str, status: int | None, message: str = "boom") -> None:
-        self.errors[channel_id] = SourceError(message, status=status)
+    def fail(self, channel_id: str, status: int | None, message: str = "boom",
+             www_authenticate: str | None = None, body: str | None = None) -> None:
+        self.errors[channel_id] = SourceError(
+            message, status=status, www_authenticate=www_authenticate, body=body)
 
     def recover(self, channel_id: str) -> None:
         self.errors.pop(channel_id, None)
 
-    def fail_thread(self, parent_id: str, status: int | None, message: str = "boom") -> None:
-        self.thread_errors[parent_id] = SourceError(message, status=status)
+    def fail_seq(self, channel_id: str, statuses: list[tuple[int | None, str]]) -> None:
+        """Fail the next len(statuses) fetches of this channel with these
+        (status, message) pairs, in order, then behave normally. For
+        interleaved-error tests: a 401, then a 500, then a 401, ..."""
+        self.error_seqs[channel_id] = [SourceError(msg, status=s) for s, msg in statuses]
+
+    def fail_thread(self, parent_id: str, status: int | None, message: str = "boom",
+                    www_authenticate: str | None = None, body: str | None = None) -> None:
+        self.thread_errors[parent_id] = SourceError(
+            message, status=status, www_authenticate=www_authenticate, body=body)
 
     def recover_thread(self, parent_id: str) -> None:
         self.thread_errors.pop(parent_id, None)
@@ -58,6 +69,9 @@ class FakeSource:
     # --- Source interface ---
     def fetch(self, channel: Channel, since: str | None) -> list[dict[str, Any]]:
         self.calls.append((channel.id, since))
+        seq = self.error_seqs.get(channel.id)
+        if seq:
+            raise seq.pop(0)
         if channel.id in self.errors:
             raise self.errors[channel.id]
         items = self.items.get(channel.id, [])

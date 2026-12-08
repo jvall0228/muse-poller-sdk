@@ -100,3 +100,25 @@ test("fetch HTTP error carries status", async () => {
   const err = await makeSource(cfg()).fetch(CH, undefined).then(() => null, (e) => e);
   expect((err as daemon.SourceError).status).toBe(429);
 });
+
+test("fetch HTTP 401 carries www-authenticate and body", async () => {
+  // Spec point 2: the daemon logs the challenge + body on a 401, so the
+  // adapter must carry them on the error.
+  stubFetch(() => new Response('{"error": "invalid_auth"}', { status: 401,
+    headers: { "www-authenticate": 'Bearer realm="slack", error="invalid_token"' } }));
+  const err = await makeSource(cfg()).fetch(CH, undefined).then(() => null, (e) => e);
+  expect((err as daemon.SourceError).status).toBe(401);
+  expect((err as daemon.SourceError).wwwAuthenticate)
+    .toBe('Bearer realm="slack", error="invalid_token"');
+  expect((err as daemon.SourceError).body).toBe('{"error": "invalid_auth"}');
+});
+
+test("fetch invalid_auth body attached", async () => {
+  // ok:false 401s have no HTTP headers to carry; the raw JSON body is
+  // the diagnostic.
+  stubFetch(() => ({ ok: false, error: "invalid_auth" }));
+  const err = await makeSource(cfg()).fetch(CH, undefined).then(() => null, (e) => e);
+  expect((err as daemon.SourceError).status).toBe(401);
+  expect((err as daemon.SourceError).body).toBe('{"ok":false,"error":"invalid_auth"}');
+  expect((err as daemon.SourceError).wwwAuthenticate).toBeUndefined();
+});
