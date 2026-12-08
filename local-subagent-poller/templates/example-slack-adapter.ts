@@ -2,7 +2,15 @@
 //
 // Config (`adapter_options`):
 //   token_env  - name of the environment variable holding the bot token
+//   token_file - path to a file holding the bot token (takes precedence over
+//                token_env; re-read on refresh — the rotation path, since an
+//                env var cannot change under a running process)
 //   self_id    - the bot's own user id (its lines are never queued)
+//
+// Token reuse: the token is read once at construction and reused for every
+// call; it is re-read only in `refreshAuth`, which the daemon calls after a
+// 401 before retrying — so the retry is a fresh-auth attempt, not a replay
+// with the same dead token.
 //
 // Expected API: conversations.history / conversations.replies. History is
 // newest first; thread replies come back oldest first and are reversed here,
@@ -35,6 +43,7 @@
 //   `SourceError(status=404)` so the daemon drops the parent.
 //   On a 401 the error also carries the `www-authenticate` header and the
 //   response body, which the daemon logs (redacted) as the auth diagnostic.
+import { readFileSync } from "node:fs";
 import { SourceError } from "./daemon.ts";
 import type { Channel, Config, Item, Source } from "./daemon.ts";
 
@@ -43,7 +52,23 @@ const PAGE = 200; // conversations.replies max per page
 
 export function makeSource(config: Config): Source {
   const opts = config.adapterOptions;
-  const token = process.env[String(opts.token_env ?? "")] ?? "";
+  const tokenEnv = String(opts.token_env ?? "");
+  const tokenFile = opts.token_file ? String(opts.token_file) : "";
+  function readToken(): string {
+    // The token from its source: the file when `token_file` is set, else
+    // the env var. Empty when the source is absent (a missing file, an
+    // unset var) — callers, not this helper, decide that an empty token
+    // after a refresh is an error.
+    if (tokenFile) {
+      try {
+        return readFileSync(tokenFile, "utf8").trim();
+      } catch {
+        return "";
+      }
+    }
+    return process.env[tokenEnv] ?? "";
+  }
+  let token = readToken();
   const selfId = opts.self_id;
   const timeoutMs = config.callTimeoutSecs * 1000;
 
@@ -89,6 +114,14 @@ export function makeSource(config: Config): Source {
   }
 
   return {
+    refreshAuth(): void {
+      // Re-fetch the token so the daemon's 401 retry is a fresh-auth
+      // attempt. Throws SourceError(401) when the refresh yields no token
+      // (the daemon logs it as auth_refresh_failed and keeps counting the
+      // original 401s). Never includes the token in the message.
+      token = readToken();
+      if (!token) throw new SourceError("slack token unavailable after refresh", 401);
+    },
     async fetch(channel: Channel, since: string | undefined): Promise<Item[]> {
       const params: Record<string, string> = { channel: channel.id, limit: "25" };
       if (since) params.oldest = since;
