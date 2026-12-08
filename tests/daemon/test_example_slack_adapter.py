@@ -191,8 +191,13 @@ def test_token_reused_across_calls_and_refreshed_from_file(tmp_path, monkeypatch
     # re-reads it.
     token_file = tmp_path / "token.txt"
     token_file.write_text("xoxb-old-token\n")
-    cfg = make_config(adapter_options={"token_env": "SLACK_TEST_TOKEN",
-                                       "token_file": str(token_file), "self_id": "BOT"})
+    cfg = make_config(
+        adapter_options={
+            "token_env": "SLACK_TEST_TOKEN",
+            "token_file": str(token_file),
+            "self_id": "BOT",
+        }
+    )
     src = SlackSource(cfg)
     auth = stub_urlopen_headers(monkeypatch, ok_history)
     src.fetch(CH, None)
@@ -225,8 +230,13 @@ def test_refresh_auth_empty_token_raises_401(tmp_path, monkeypatch):
     # message never carries a token value.
     token_file = tmp_path / "token.txt"
     token_file.write_text("xoxb-old-token\n")
-    cfg = make_config(adapter_options={"token_env": "SLACK_TEST_TOKEN",
-                                       "token_file": str(token_file), "self_id": "BOT"})
+    cfg = make_config(
+        adapter_options={
+            "token_env": "SLACK_TEST_TOKEN",
+            "token_file": str(token_file),
+            "self_id": "BOT",
+        }
+    )
     src = SlackSource(cfg)
     token_file.unlink()  # the rotation deleted the token file
     with pytest.raises(SourceError) as ei:

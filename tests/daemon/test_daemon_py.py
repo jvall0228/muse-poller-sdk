@@ -357,6 +357,38 @@ def test_401_refresh_failure_logged_and_ladder_continues(tmp_path, capsys):
     assert events[-1]["event"] == "auth_error"
 
 
+def test_401_async_refresh_is_logged_not_awaited(tmp_path, capsys):
+    # A refresh_auth that returns a coroutine is a contract violation:
+    # the daemon has no event loop, so it closes the coroutine and logs
+    # the refresh as failed instead of silently never refreshing (and no
+    # "coroutine was never awaited" warning leaks).
+    cfg = make_config(tmp_path, max_failures=5, poll_secs=5, call_timeout_secs=5,
+                      backoff_steps_secs=[10, 20], thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+
+    async def refresh():
+        src.refresh_calls.append("refresh")
+
+    src.refresh_auth = refresh  # type: ignore[method-assign]
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        src.recover("c1")
+
+    run(cfg, src, max_polls=2, sleep=sleep)
+    assert sleeps == [15]
+    assert len(src.calls) == 2
+    assert src.refresh_calls == []  # the coroutine body never ran
+    err = capsys.readouterr().err
+    assert "coroutine was never awaited" not in err
+    events = [json.loads(x) for x in err.splitlines()]
+    failed_refresh = [e for e in events if e["event"] == "auth_refresh_failed"]
+    assert len(failed_refresh) == 1
+    assert "must be synchronous" in failed_refresh[0]["error"]
+
+
 def test_message_text_401_is_not_auth(tmp_path):
     cfg = make_config(tmp_path, max_failures=2)
     src = FakeSource()

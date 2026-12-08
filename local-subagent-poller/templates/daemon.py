@@ -129,6 +129,7 @@ import argparse
 import fcntl
 import importlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -273,9 +274,11 @@ class Source(Protocol):
         dead token. Optional: the daemon only calls this when the adapter
         defines it; without it the retry reuses the same credential.
         Fetch the token once and reuse it across calls — refresh only on
-        a 401 (this method) or on expiry. Raise SourceError on failure;
-        never include a credential value in the message (the daemon logs
-        it, redacted only for labeled patterns)."""
+        a 401 (this method) or on expiry. Must be synchronous — the daemon
+        calls it directly and never awaits it (an async refresh is logged
+        as a failed refresh instead of silently never running). Raise
+        SourceError on failure; never include a credential value in the
+        message (the daemon logs it, redacted only for labeled patterns)."""
         ...
 
 
@@ -595,10 +598,20 @@ def _refresh_auth(source: Source) -> None:
     if not callable(refresh):
         return
     try:
-        refresh()
+        result = refresh()
     except Exception as e:  # noqa: BLE001 - a failed refresh must not mask the 401
         log("warn", "auth_refresh_failed", error=_redact_auth_value(str(e)),
             status=getattr(e, "status", None))
+        return
+    if inspect.iscoroutine(result):
+        # An async refresh is a contract violation, not a refresh: the
+        # daemon has no event loop, so the coroutine would be dropped
+        # unawaited and the retry would replay the dead token. Close it
+        # (so no "coroutine was never awaited" warning leaks) and log it
+        # as a failed refresh — the ladder still counts the original 401.
+        result.close()
+        log("warn", "auth_refresh_failed",
+            error="refresh_auth must be synchronous (returned a coroutine)")
 
 
 def is_not_found_error(e: BaseException) -> bool:
