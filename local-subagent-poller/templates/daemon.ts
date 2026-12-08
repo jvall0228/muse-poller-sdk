@@ -31,9 +31,12 @@
 //   auth_retry_backoff_secs optional, default [15, 60, 180]: sleeps between
 //                        consecutive 401 retries (floored by poll_secs, like
 //                        the general backoff); the first 401 sleeps step 0.
-//                        Each retry is a fresh source call, so an adapter
-//                        that re-authenticates per call gets a fresh auth
-//                        attempt.
+//                        Before each retry the daemon asks the adapter to
+//                        re-fetch its credential (`Source.refreshAuth`,
+//                        when the adapter defines it), so the retry is a
+//                        fresh-auth attempt, not a replay with the same dead
+//                        token; an adapter without it retries with the same
+//                        credential.
 //   max_consecutive_auth_failures optional, default 3: consecutive 401s
 //                        with no good cycle between them before the daemon
 //                        gives up (error.json kind "auth", exit non-zero).
@@ -73,7 +76,8 @@
 //   as a failure: the heartbeat is not written, and after max_failures such
 //   cycles in a row the daemon writes error.json and exits non-zero. A 401
 //   (credential-wide) is retried first, with a fresh auth attempt each
-//   time, and exits only after max_consecutive_auth_failures (default 3)
+//   time (the adapter re-fetches its credential via `refreshAuth` when it
+//   defines one), and exits only after max_consecutive_auth_failures (default 3)
 //   consecutive 401s; an auth error on every channel in one cycle counts
 //   the same way. A channel failing max_failures cycles in a row while
 //   others succeed gets channel-warning.json and the daemon keeps running.
@@ -92,8 +96,11 @@
 //
 // Credentials: read the source token from the environment or a secrets store
 // inside the adapter - never hard-code it, never commit it, keep it out of
-// logs and queue lines. An expired or revoked credential is a 401
-// SourceError; the daemon retries it with a fresh auth attempt each time
+// logs and queue lines. Fetch the token once and reuse it across calls;
+// re-fetch only on a 401 (via `Source.refreshAuth`) or when the token
+// expires. An expired or revoked credential is a 401
+// SourceError; the daemon asks the adapter to re-fetch its credential and
+// retries it with a fresh auth attempt each time
 // (backoff `auth_retry_backoff_secs`) and exits non-zero after
 // `max_consecutive_auth_failures` consecutive 401s, so a dead credential
 // still surfaces instead of retrying forever. A 401 is transient more
@@ -224,6 +231,16 @@ export interface Source {
    *  body to the SourceError when you have them — the daemon logs them
    *  redacted so the next 401 can be diagnosed from the log alone. */
   fetchThread?(channel: Channel, parentCursor: string, since: string): Promise<Item[]>;
+  /** Re-fetch the credential after a 401 (re-read a rotated token file,
+   *  re-login, drop and re-create a session), so the daemon's retry is a
+   *  fresh-auth attempt instead of a replay with the same dead token.
+   *  Optional: the daemon only calls this when the adapter defines it;
+   *  without it the retry reuses the same credential. Fetch the token once
+   *  and reuse it across calls — refresh only on a 401 (this method) or on
+   *  expiry. Throw SourceError on failure; never include a credential value
+   *  in the message (the daemon logs it, redacted only for labeled
+   *  patterns). May be async. */
+  refreshAuth?(): void | Promise<void>;
 }
 
 // --------------------------------------------------------------------------
@@ -574,6 +591,21 @@ const THREADS_FILE = "threads.json";
 
 function threadCapable(source: Source): boolean {
   return typeof source.fetchThread === "function";
+}
+
+async function refreshSourceAuth(source: Source): Promise<void> {
+  // Re-fetch the credential after a 401, when the adapter supports it,
+  // so the retry is a fresh-auth attempt instead of a replay with the same
+  // dead token. Adapters without `refreshAuth` retry with the same
+  // credential, as before. A failed refresh is logged, never thrown: the
+  // 401 it follows is the failure the ladder counts, and the retry still
+  // happens — the next 401 (or a success) decides the outcome.
+  if (typeof source.refreshAuth !== "function") return;
+  try {
+    await source.refreshAuth();
+  } catch (e) {
+    log("warn", "auth_refresh_failed", { error: redactAuthValue(errMsg(e)), status: errStatus(e) });
+  }
 }
 
 function isoToEpoch(s: unknown): number {
@@ -952,10 +984,11 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
     if (sweepOn) ({ threads, needsSeed } = loadThreads(c));
     let failures = 0;
     // Consecutive 401s with no good cycle between them. A 401 is retried
-    // with a fresh auth attempt each time (each cycle is a fresh source
-    // call); only a run of maxConsecutiveAuthFailures gives up. Separate
-    // from `failures`: other errors neither reset this count nor count
-    // toward it.
+    // with a fresh auth attempt each time: the daemon asks the adapter to
+    // re-fetch its credential (refreshAuth, when it has one) before the
+    // retry sleep; only a run of maxConsecutiveAuthFailures gives up.
+    // Separate from `failures`: other errors neither reset this count nor
+    // count toward it.
     let authFailures = 0;
     let polls = 0;
     const startedAt = now();
@@ -986,6 +1019,7 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
               log("error", "auth_error", { detail: "exiting - check the credential" });
               return 1;
             }
+            await refreshSourceAuth(source);
             await sleep(Math.max(1000, Math.max(c.pollSecs, step) * 1000));
             continue;
           }
@@ -1008,7 +1042,8 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
         // A 401 anywhere in the cycle fails the cycle as auth: no
         // heartbeat, no cursor advance, no channel-warning for it — the
         // same as the Python daemon, which aborts the pass on the first
-        // channel failure. Retry with a fresh auth attempt; exit only
+        // channel failure. Retry with a fresh auth attempt (the adapter
+        // re-fetches its credential first); exit only
         // after maxConsecutiveAuthFailures in a row.
         if (res.credentialError || (res.authError && res.failedChannels === c.channels.length)) {
           const authErr = res.credentialError ?? res.authError;
@@ -1027,6 +1062,7 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
             log("error", "auth_error", { detail: "exiting - check the credential" });
             return 1;
           }
+          await refreshSourceAuth(source);
           backoffSecs = step;
         } else {
           // Per-channel consecutive failures: a channel that keeps failing
@@ -1074,7 +1110,8 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
         if (isAuthError(e)) {
           // Transient until proven otherwise: a gateway flap or a token
           // mid-rotation 401s once and recovers. Retry with a fresh auth
-          // attempt; exit only after maxConsecutiveAuthFailures in a row.
+          // attempt (the adapter re-fetches its credential first); exit
+          // only after maxConsecutiveAuthFailures in a row.
           // A 401 does not touch the general `failures` budget.
           authFailures++;
           const step = authStepFor(authFailures);
@@ -1087,6 +1124,7 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
             log("error", "auth_error", { detail: "exiting - check the credential" });
             return 1;
           }
+          await refreshSourceAuth(source);
           backoffSecs = step;
         } else {
           failures++;

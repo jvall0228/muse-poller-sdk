@@ -259,6 +259,83 @@ test("auth config validation and defaults", () => {
   for (const over of bad) expect(() => cfg(over)).toThrow(daemon.ConfigError);
 });
 
+test("a 401 refreshes the credential before the retry", async () => {
+  // The retry must be a fresh-auth attempt: after the 401 the daemon asks
+  // the adapter to re-fetch its credential, before the retry sleep. A good
+  // cycle refreshes nothing.
+  const c = cfg({ max_failures: 5, poll_secs: 5, call_timeout_secs: 5, backoff_steps_secs: [10, 20],
+    thread_sweep_per_poll: 0, channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.fail("c1", 401, "expired");
+  const sleeps: number[] = [];
+  const { result } = await withLogs(() => daemon.run(c, src, { maxPolls: 2, sleep: async (ms) => {
+    sleeps.push(ms);
+    src.recover("c1"); // the retry's fresh auth attempt succeeds
+  } }));
+  expect(result).toBe(0);
+  expect(sleeps).toEqual([15000]);
+  expect(src.calls).toHaveLength(2);
+  expect(src.refreshCalls).toEqual(["refresh"]); // once, after the 401 — never on success
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+});
+
+test("three consecutive 401s refresh after the 1st and 2nd, not on exit", async () => {
+  const c = cfg({ max_failures: 5, thread_sweep_per_poll: 0,
+    channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.fail("c1", 401, "expired");
+  const sleeps: number[] = [];
+  const { result } = await withLogs(() =>
+    daemon.run(c, src, { sleep: async (ms) => { sleeps.push(ms); } }));
+  expect(result).toBe(1);
+  expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+  expect(src.calls).toHaveLength(3);
+  expect(src.refreshCalls).toEqual(["refresh", "refresh"]);
+  expect(sleeps).toEqual([60000, 60000]);
+});
+
+test("a 401 without refreshAuth retries unchanged", async () => {
+  // An adapter without refreshAuth: the daemon retries with the same
+  // credential, exactly as before — no crash, no extra log event.
+  const c = cfg({ max_failures: 5, poll_secs: 5, call_timeout_secs: 5, backoff_steps_secs: [10, 20],
+    thread_sweep_per_poll: 0, channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource("bot", false);
+  src.fail("c1", 401, "expired");
+  const sleeps: number[] = [];
+  const { result } = await withLogs(() => daemon.run(c, src, { maxPolls: 2, sleep: async (ms) => {
+    sleeps.push(ms);
+    src.recover("c1");
+  } }));
+  expect(result).toBe(0);
+  expect(sleeps).toEqual([15000]);
+  expect(src.calls).toHaveLength(2);
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+});
+
+test("a failing refresh is logged and the 401 ladder continues", async () => {
+  // Hostile input: the refresh itself fails with a 401 of its own. The
+  // daemon must log it and keep counting the fetch 401s — the refresh
+  // failure is not a second auth failure, and the ladder still exits
+  // after 3.
+  const c = cfg({ max_failures: 5, thread_sweep_per_poll: 0,
+    channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.fail("c1", 401, "expired");
+  src.refreshError = new daemon.SourceError("refresh exploded", 401);
+  const sleeps: number[] = [];
+  const { result, logs } = await withLogs(() =>
+    daemon.run(c, src, { sleep: async (ms) => { sleeps.push(ms); } }));
+  expect(result).toBe(1);
+  expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+  expect(src.calls).toHaveLength(3);
+  expect(src.refreshCalls).toEqual(["refresh", "refresh"]);
+  expect(sleeps).toEqual([60000, 60000]);
+  const failedRefresh = logs.filter((l) => l.event === "auth_refresh_failed");
+  expect(failedRefresh).toHaveLength(2);
+  expect(failedRefresh.every((l) => l.error === "refresh exploded")).toBe(true);
+  expect(logs.at(-1)!.event).toBe("auth_error");
+});
+
 test("a second instance is refused; a stale pidfile is replaced", async () => {
   const c = cfg();
   const release = daemon.takeDaemonLock(c);
@@ -1011,4 +1088,22 @@ test("thread seed 401 retries, then succeeds", async () => {
   expect(src.calls).toHaveLength(3);
   expect(existsSync(join(sd(c), "threads.json"))).toBe(true);
   expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+});
+
+test("thread seed 401 refreshes the credential", async () => {
+  // The seed 401 retries under the same budget — and the retry is a
+  // fresh-auth attempt too: refresh runs after the seed 401, once.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  src.fail("c1", 401, "token expired");
+  const sleeps: number[] = [];
+  const { result } = await withLogs(() => daemon.run(c, src, { maxPolls: 1, sleep: async (ms) => {
+    sleeps.push(ms);
+    src.recover("c1");
+  } }));
+  expect(result).toBe(0);
+  expect(sleeps).toEqual([60000]);
+  expect(src.refreshCalls).toEqual(["refresh"]);
+  expect(existsSync(join(sd(c), "threads.json"))).toBe(true);
 });

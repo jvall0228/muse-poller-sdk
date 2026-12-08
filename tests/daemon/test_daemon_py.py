@@ -5,7 +5,7 @@ import threading
 
 import daemon
 import pytest
-from daemon import Config, ConfigError, parse_config, run
+from daemon import Config, ConfigError, SourceError, parse_config, run
 from fake_adapter import FakeSource
 
 
@@ -275,6 +275,86 @@ def test_auth_config_validation_and_defaults(tmp_path):
                   {"max_consecutive_auth_failures": 1.5}]:
         with pytest.raises(ConfigError):
             make_config(tmp_path, **patch)
+
+
+def test_401_refresh_called_before_retry(tmp_path):
+    # The retry must be a fresh-auth attempt: after the 401 the daemon
+    # asks the adapter to re-fetch its credential, before the retry sleep.
+    # A good poll refreshes nothing.
+    cfg = make_config(tmp_path, max_failures=5, poll_secs=5, call_timeout_secs=5,
+                      backoff_steps_secs=[10, 20], thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        src.recover("c1")  # the retry's fresh auth attempt succeeds
+
+    run(cfg, src, max_polls=2, sleep=sleep)
+    assert sleeps == [15]
+    assert len(src.calls) == 2
+    assert src.refresh_calls == ["refresh"]  # once, after the 401 — never on success
+    assert not os.path.exists(os.path.join(cfg.state_dir, "error.json"))
+
+
+def test_401_refresh_called_each_retry_not_on_exit(tmp_path):
+    # Three consecutive 401s: the daemon refreshes after the 1st and 2nd
+    # (both are retried) but not after the 3rd — it exits instead.
+    cfg = make_config(tmp_path, max_failures=5, thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+    sleeps = []
+    with pytest.raises(SystemExit) as ei:
+        run(cfg, src, sleep=sleeps.append)
+    assert ei.value.code == 1
+    assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
+    assert len(src.calls) == 3
+    assert src.refresh_calls == ["refresh", "refresh"]
+    assert sleeps == [60, 60]
+
+
+def test_401_without_refresh_auth_retries_unchanged(tmp_path):
+    # An adapter without refresh_auth: the daemon retries with the same
+    # credential, exactly as before — no crash, no extra log event.
+    cfg = make_config(tmp_path, max_failures=5, poll_secs=5, call_timeout_secs=5,
+                      backoff_steps_secs=[10, 20], thread_sweep_per_poll=0)
+    src = FakeSource(with_refresh=False)
+    src.fail("c1", 401, "token expired")
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        src.recover("c1")
+
+    run(cfg, src, max_polls=2, sleep=sleep)
+    assert sleeps == [15]
+    assert len(src.calls) == 2
+    assert not os.path.exists(os.path.join(cfg.state_dir, "error.json"))
+
+
+def test_401_refresh_failure_logged_and_ladder_continues(tmp_path, capsys):
+    # Hostile input: the refresh itself fails with a 401 of its own. The
+    # daemon must log it and keep counting the fetch 401s — the refresh
+    # failure is not a second auth failure, and the ladder still exits
+    # after 3.
+    cfg = make_config(tmp_path, max_failures=5, thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+    src.refresh_error = SourceError("refresh exploded", status=401)
+    sleeps = []
+    with pytest.raises(SystemExit) as ei:
+        run(cfg, src, sleep=sleeps.append)
+    assert ei.value.code == 1
+    assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
+    assert len(src.calls) == 3
+    assert src.refresh_calls == ["refresh", "refresh"]
+    assert sleeps == [60, 60]
+    events = [json.loads(x) for x in capsys.readouterr().err.splitlines()]
+    failed_refresh = [e for e in events if e["event"] == "auth_refresh_failed"]
+    assert len(failed_refresh) == 2
+    assert all(e["error"] == "refresh exploded" for e in failed_refresh)
+    assert events[-1]["event"] == "auth_error"
 
 
 def test_message_text_401_is_not_auth(tmp_path):
@@ -1016,3 +1096,22 @@ def test_thread_seed_401_retries_then_succeeds(tmp_path):
     assert len(src.calls) == 3
     assert os.path.exists(os.path.join(cfg.state_dir, "threads.json"))
     assert not os.path.exists(os.path.join(cfg.state_dir, "error.json"))
+
+
+def test_thread_seed_401_refresh_called(tmp_path):
+    # The seed 401 retries under the same budget — and the retry is a
+    # fresh-auth attempt too: refresh runs after the seed 401, once.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    src.fail("c1", 401, "token expired")
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        src.recover("c1")
+
+    run(cfg, src, max_polls=1, sleep=sleep)
+    assert sleeps == [60]
+    assert src.refresh_calls == ["refresh"]
+    assert os.path.exists(os.path.join(cfg.state_dir, "threads.json"))
