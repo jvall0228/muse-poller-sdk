@@ -49,6 +49,7 @@ Thread handling (the sweep contract - see `Source.fetch_thread`):
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -91,11 +92,13 @@ class SlackSource:
         if not self.token:
             raise SourceError("slack token unavailable after refresh", status=401)
 
-    def _api(self, method: str, params: dict[str, str]) -> dict[str, Any]:
+    def _api(self, method: str, params: dict[str, str],
+             timeout: float | None = None) -> dict[str, Any]:
         url = f"{_API}/{method}?{urllib.parse.urlencode(params)}"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(
+                    req, timeout=self.timeout if timeout is None else timeout) as resp:
                 body = json.load(resp)
         except urllib.error.HTTPError as e:
             # Attach the HTTP status: the daemon decides auth on it, never on text.
@@ -185,15 +188,21 @@ class SlackSource:
         # until exhausted, then reverse. The daemon advances last_reply past
         # everything returned, so returning one page would lose replies on a
         # thread past a page. The cursor guard stops a buggy next_cursor
-        # from looping forever; the call timeout bounds the whole fetch.
+        # from looping forever. One call timeout bounds the whole fetch:
+        # each page gets the time left on that deadline, so a long thread
+        # takes at most one timeout, not pages x timeout.
+        deadline = time.monotonic() + self.timeout
         out: list[dict[str, Any]] = []
         cursor: str | None = None
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SourceError("thread fetch deadline exceeded")
             params = {"channel": channel.id, "ts": parent_cursor,
                       "oldest": since, "limit": str(_PAGE)}
             if cursor:
                 params["cursor"] = cursor
-            body = self._api("conversations.replies", params)
+            body = self._api("conversations.replies", params, timeout=remaining)
             messages = body.get("messages", [])
             if not isinstance(messages, list):
                 raise SourceError("slack: messages is not a list")

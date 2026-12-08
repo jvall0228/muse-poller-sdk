@@ -212,3 +212,31 @@ test("refreshAuth with no token throws 401", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("fetchThread is bounded by one call timeout", async () => {
+  // Nit 5b, extended to the example adapter: one call timeout bounds the
+  // whole fetch, not one per page. Each stubbed page takes 1.2s against a
+  // 1s timeout, so the deadline is spent after the first page and the
+  // fetch throws instead of paging on. The stub ignores the per-call
+  // AbortSignal, so the deadline check is what fires.
+  const parent = "1796500000.000000";
+  const replies = Array.from({ length: 249 }, (_, k) => ({
+    ts: `1796500000.${String(k + 1).padStart(6, "0")}`, user: "U1",
+    text: `r${k + 1}`, thread_ts: parent,
+  }));
+  const page1 = [{ ts: parent, user: "U1", text: "parent", thread_ts: parent },
+    ...replies.slice(0, 199)];
+  const page2 = replies.slice(199);
+  globalThis.fetch = (async (url: unknown) => {
+    await new Promise((r) => setTimeout(r, 1200));
+    const u = String(url);
+    const body = !u.includes("cursor=")
+      ? { ok: true, messages: page1, response_metadata: { next_cursor: "page2" } }
+      : { ok: true, messages: page2, response_metadata: { next_cursor: "" } };
+    return new Response(JSON.stringify(body), { status: 200 });
+  }) as typeof fetch;
+  const err = await makeSource(cfg({ call_timeout_secs: 1 }))
+    .fetchThread!(CH, parent, parent).then(() => null, (e) => e);
+  expect(err).toBeInstanceOf(daemon.SourceError);
+  expect((err as Error).message).toContain("deadline");
+});

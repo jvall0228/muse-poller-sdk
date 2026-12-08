@@ -4,6 +4,7 @@ urllib is stubbed: no live Slack calls.
 """
 import io
 import json
+import time
 import urllib.error
 import urllib.request
 
@@ -243,3 +244,30 @@ def test_refresh_auth_empty_token_raises_401(tmp_path, monkeypatch):
         src.refresh_auth()
     assert ei.value.status == 401
     assert "xoxb-" not in str(ei.value)
+
+
+def test_fetch_thread_deadline_bounds_whole_fetch(monkeypatch):
+    # Nit 5b, extended to the example adapter: one call timeout bounds the
+    # whole fetch, not one per page. Each stubbed page takes 1.2s against a
+    # 1s timeout, so the deadline is spent after the first page and the
+    # fetch raises instead of paging on. The stub ignores the per-call
+    # timeout (it cannot enforce it), so the deadline check is what fires.
+    parent = "1796500000.000000"
+    replies = [{"ts": f"1796500000.{i:06d}", "user": "U1", "text": f"r{i}",
+                "thread_ts": parent} for i in range(1, 250)]
+    page1 = [{"ts": parent, "user": "U1", "text": "parent", "thread_ts": parent}]
+    page1 += replies[:199]
+    page2 = replies[199:]
+
+    def handler(url):
+        time.sleep(1.2)
+        if "cursor=" not in url:
+            return {"ok": True, "messages": page1,
+                    "response_metadata": {"next_cursor": "page2"}}
+        return {"ok": True, "messages": page2,
+                "response_metadata": {"next_cursor": ""}}
+
+    stub_urlopen(monkeypatch, handler)
+    with pytest.raises(SourceError) as ei:
+        SlackSource(make_config(call_timeout_secs=1)).fetch_thread(CH, parent, parent)
+    assert "deadline" in str(ei.value)

@@ -75,13 +75,14 @@ export function makeSource(config: Config): Source {
   const selfId = opts.self_id;
   const timeoutMs = config.callTimeoutSecs * 1000;
 
-  async function api(method: string, params: Record<string, string>): Promise<Record<string, unknown>> {
+  async function api(method: string, params: Record<string, string>,
+                     timeoutMsOverride?: number): Promise<Record<string, unknown>> {
     const url = `${API}/${method}?${new URLSearchParams(params)}`;
     let res: Response;
     try {
       res = await fetch(url, {
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(timeoutMsOverride ?? timeoutMs),
       });
     } catch (e) {
       throw new SourceError(`slack request failed: ${(e as Error).message}`);
@@ -163,14 +164,19 @@ export function makeSource(config: Config): Source {
       // until exhausted, then reverse. The daemon advances last_reply past
       // everything returned, so returning one page would lose replies on a
       // thread past a page. The cursor guard stops a buggy next_cursor
-      // from looping forever; the call timeout bounds the whole fetch.
+      // from looping forever. One call timeout bounds the whole fetch:
+      // each page gets the time left on that deadline, so a long thread
+      // takes at most one timeout, not pages x timeout.
+      const deadline = Date.now() + timeoutMs;
       const out: Item[] = [];
       let cursor: string | undefined;
       for (;;) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new SourceError("thread fetch deadline exceeded");
         const params: Record<string, string> = { channel: channel.id, ts: parentCursor,
           oldest: since, limit: String(PAGE) };
         if (cursor) params.cursor = cursor;
-        const body = await api("conversations.replies", params);
+        const body = await api("conversations.replies", params, remaining);
         const messages = body.messages;
         if (!Array.isArray(messages)) throw new SourceError("slack: messages is not a list");
         out.push(...(messages as Item[]));
