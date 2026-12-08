@@ -1,8 +1,27 @@
 # Changelog
 
+## 1.7.0 — 2026-12-08
+
+Token reuse: a 401 retry re-fetches the credential first instead of replaying the same dead token (ADR-24). The measurement behind it: the gateway client presents the same `hsurr:*` surrogate on every call (three consecutive authd lookups returned byte-identical values), so no per-call token refresh happens client-side — but the daemon still logged in fresh five times a minute (one `client.py` subprocess per channel read, ~3.9s per call, ~14s polls), and the 401s sped up as restarts piled on logins. The fix removes the login churn: one session, reused until a 401 drops it.
+
+### Added
+
+- **Optional `Source.refresh_auth()` (ADR-24).** After a 401 (seed or poll, both daemons) and before the retry sleep, the daemon calls the adapter's `refresh_auth()` when it defines one, so the 1.6.0 retry is a fresh-auth attempt, not a replay with the same dead token. An adapter without it retries exactly as before. A failed refresh is logged (`auth_refresh_failed`, warn, redacted) and never breaks the ladder — the exit still comes after `max_consecutive_auth_failures` consecutive 401s, and no refresh runs on the exiting 401 or on a good poll. Both daemons mirrored, as in 1.5.0/1.6.0.
+- **Example Slack adapters: token cached once, refreshed on 401.** The token is read once at construction and reused for every call; `refresh_auth()` re-reads it from the token source — a `token_file` when set (the realistic rotation path, since an env var cannot change under a running process), else the env var. A refresh that yields no token raises `SourceError(401)` with no token value in the message. No new config keys.
+- **Fleet gateway adapter: one `client.py serve` process per daemon run (redeploy artifact, not deployed).** `client.py` gains a `serve` subcommand (one JSON object per line on stdin/stdout, `{"ready": true}` after a single initialize; `call-tool` unchanged). The fleet adapter holds one serve process for the adapter's lifetime: every poll's channel reads plus the sweep's reads share one MCP session, and a 401 drops the session at once so the retry is a fresh login. A process that dies mid-call is retried once on a fresh process (all calls through the adapter are reads); a timeout is not retried. stdin EOF exits the child, so a dead daemon leaves no orphaned client behind. Measured live against the gateway (read-only): first fetch 2.48s (spawn + initialize + read), second fetch on the same session 0.69s, fetch after `refresh_auth` 2.97s.
+- **Tests.** 6 new Python daemon tests and 5 new TS tests (refresh called before the retry, each retry but not on exit, adapter without refresh retries unchanged, failing refresh logged with the ladder continuing, seed 401 refreshes; Python only: an async `refresh_auth` is closed and logged as a failed refresh instead of silently never running); 3 new example-adapter tests per language (token reused across calls, rotation picked up only by refresh, empty refresh raises 401); 15 fleet-adapter tests against a fake serve-mode client (7 rewritten for the persistent transport, 8 new: one process serves many calls, 401 drops and respawns, refresh drops, dead-process respawn, dying twice raises, dying after a response respawns, timeout kills, no-ready startup fails). Full suite: 86 Python tests, 71 TS tests, `tsc --noEmit` clean. New tests verified to fail without the code change (via `git stash` on the changed file).
+
+### Open questions (for Duet)
+
+- Merge order: #13 (thread-reply sweep, 1.5.0) first, then #14 (401 retry, 1.6.0), then this — this branch is stacked on #14, and the refresh hook only has meaning once the retry ladder exists.
+- The literal refresh theory is not supported client-side: the surrogate is stable across calls, so nothing mints a fresh token per login from this VM. What the session reuse does test is the login churn itself (five fresh MCP sessions a minute → one per daemon run). If 401s persist at the same rate after the local run, the cause is gateway-side flapping, not login churn.
+- Redeploy (after merge + review): copy the new SDK `daemon.py` + this `slack_adapter.py` + the `serve`-capable `client.py` into the fleet poller, restart the daemon from the registry command, verify polling; the fleet config needs no change (no new keys). The live daemon is untouched until then.
+
 ## 1.6.0 — 2026-12-08
 
 A transient gateway 401 no longer kills the daemon on the first hit (ADR-23). The fleet-queue daemon exited on the first 401 by design while every other error type got backoff retries; in ~16 hours it took five 401s (Dec 7 22:09, Dec 8 02:00, 13:44, 14:12, 14:24 UTC) with the gaps collapsing (28 min, then 12 min), and after every one the credential verified live immediately — gateway-side flapping, not expiry. Restarts bought ~10 minutes of polling. The daemon re-authenticates fresh on every poll, so a retry is a meaningful fresh-auth attempt.
+
+[Corrected in 1.7.0: the Dec 8 14:24 timestamp has no matching daemon-log line — the daemon's last 401 exit that day was 14:12:50 and it stayed dead until its 15:02:03 restart, so the 14:24 time was when the death was observed, not a fifth 401.]
 
 ### Added
 
