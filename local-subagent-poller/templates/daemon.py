@@ -273,12 +273,15 @@ class Source(Protocol):
         retry is a fresh-auth attempt instead of a replay with the same
         dead token. Optional: the daemon only calls this when the adapter
         defines it; without it the retry reuses the same credential.
+        The daemon calls this after the backoff sleep, just before the
+        retry attempt — so the retry gets the newest credential, and so
+        no log line lands between the 401's `poll_failed` and the sleep.
         Fetch the token once and reuse it across calls — refresh only on
         a 401 (this method) or on expiry. Must be synchronous — the daemon
         calls it directly and never awaits it (an async refresh is logged
         as a failed refresh instead of silently never running). Raise
         SourceError on failure; never include a credential value in the
-        message (the daemon logs it, redacted only for labeled patterns)."""
+        message (the daemon logs it, redacted)."""
         ...
 
 
@@ -538,11 +541,13 @@ def is_auth_error(e: BaseException) -> bool:
 def _redact_auth_value(value: Any) -> str | None:
     """Scrub a 401 diagnostic value before it reaches the log: mask labeled
     credentials (`Bearer <token>`, `token=<...>`, `api-key: <...>`) and
-    truncate. This is redaction, not classification — auth is still decided
-    on status alone. A bare token with no label cannot be recognized here;
-    adapters must not put raw credentials in the body field (the
-    SourceError docstring says so). Returns None for a missing value, so
-    callers can omit the field instead of logging null."""
+    bare `hsurr:` surrogates and `xox?-` Slack tokens, and truncate.
+    This is redaction, not classification — auth is still decided
+    on status alone. Any other bare credential shape still cannot be
+    recognized here; adapters must not put raw credentials in the body
+    field (the SourceError docstring says so). Returns None for a
+    missing value, so callers can omit the field instead of logging
+    null."""
     if value is None:
         return None
     s = str(value)
@@ -555,6 +560,14 @@ def _redact_auth_value(value: Any) -> str | None:
     # value, not a key) untouched.
     s = re.sub(r"(?i)\b((?:api[-_]?key|access[_-]?token|token|secret)[\"']?\s*[:=]\s*[\"']?)[^\s\"',;}]+",
                r"\1<redacted>", s)
+    # A bare surrogate or Slack token with no label: a refresh error
+    # echoing client stderr can carry one (an `hsurr:` surrogate from
+    # the gateway client, an `xox?-` token from Slack), and no label
+    # precedes it for the patterns above to catch. The xox set covers
+    # bot (b), user (p), app (a), refresh (r), session (s) and
+    # enterprise (e) tokens.
+    s = re.sub(r"hsurr:\S+", "<redacted>", s)
+    s = re.sub(r"\bxox[abprse]-[A-Za-z0-9-]+", "<redacted>", s)
     return s[:500]
 
 
@@ -593,7 +606,12 @@ def _refresh_auth(source: Source) -> None:
     dead token. Adapters without `refresh_auth` retry with the same
     credential, as before. A failed refresh is logged, never raised: the
     401 it follows is the failure the ladder counts, and the retry still
-    happens — the next 401 (or a success) decides the outcome."""
+    happens — the next 401 (or a success) decides the outcome. Callers
+    defer this until after the backoff sleep (a `refresh_pending` flag
+    consumed at the top of the next pass), so the retry gets the newest
+    credential and no log line lands between the 401's `poll_failed` and
+    the sleep — the watchdog reads only the last log line, and requires
+    `poll_failed`, to tell backing-off from hung."""
     refresh = getattr(source, "refresh_auth", None)
     if not callable(refresh):
         return
@@ -603,15 +621,22 @@ def _refresh_auth(source: Source) -> None:
         log("warn", "auth_refresh_failed", error=_redact_auth_value(str(e)),
             status=getattr(e, "status", None))
         return
-    if inspect.iscoroutine(result):
+    if inspect.isawaitable(result):
         # An async refresh is a contract violation, not a refresh: the
-        # daemon has no event loop, so the coroutine would be dropped
+        # daemon has no event loop, so the awaitable would be dropped
         # unawaited and the retry would replay the dead token. Close it
-        # (so no "coroutine was never awaited" warning leaks) and log it
-        # as a failed refresh — the ladder still counts the original 401.
-        result.close()
+        # when it is a coroutine (only coroutines can be closed) and log
+        # it as a failed refresh — the ladder still counts the original
+        # 401. inspect.iscoroutine alone would miss a Future, a Task, or
+        # a custom __await__, which would be silently dropped as a
+        # successful refresh.
+        if inspect.iscoroutine(result):
+            result.close()
+            detail = "a coroutine"
+        else:
+            detail = "an awaitable"
         log("warn", "auth_refresh_failed",
-            error="refresh_auth must be synchronous (returned a coroutine)")
+            error=f"refresh_auth must be synchronous (returned {detail})")
 
 
 def is_not_found_error(e: BaseException) -> bool:
@@ -989,12 +1014,19 @@ def run(
         failures = 0
         # Consecutive 401s with no good poll between them. A 401 is retried
         # with a fresh auth attempt each time: the daemon asks the adapter
-        # to re-fetch its credential (refresh_auth, when it has one)
-        # before the retry sleep; only a run of
+        # to re-fetch its credential (refresh_auth, when it has one) AFTER
+        # the backoff sleep, just before the retry attempt — so the retry
+        # gets the newest credential (a token that rotated mid-sleep is
+        # picked up) and so no log line lands between the 401's
+        # poll_failed and the sleep (the watchdog reads only the last log
+        # line, and requires poll_failed, to tell backing-off from hung).
+        # A refresh pending when the daemon stops is dropped: the
+        # credential is discarded with the process. Only a run of
         # max_consecutive_auth_failures gives up.
         # Separate from `failures`: other errors neither reset this count
         # nor count toward it.
         auth_failures = 0
+        refresh_pending = False
         polls = 0
         started_at = clock()
         last_good_poll: float | None = None
@@ -1006,6 +1038,11 @@ def run(
             # A 401 here retries under the same budget as a poll 401: a
             # gateway flap at startup is the same flap mid-run.
             while True:
+                if refresh_pending:
+                    # The previous seed 401's refresh, deferred past the
+                    # backoff sleep so the retry is a fresh-auth attempt.
+                    _refresh_auth(source)
+                    refresh_pending = False
                 try:
                     if seed_threads(config, source, threads) > 0:
                         save_threads(config, threads)
@@ -1025,7 +1062,7 @@ def run(
                             write_error(config, "auth", _redact_auth_value(str(e)))
                             log("error", "auth_error", detail="exiting - check the credential")
                             raise SystemExit(1) from None
-                        _refresh_auth(source)
+                        refresh_pending = True
                         sleep(max(config.poll_secs, step))
                         continue
                     log("warn", "thread_seed_failed", error=str(e)[:500],
@@ -1035,6 +1072,14 @@ def run(
             if os.path.exists(config.stop_file):
                 log("info", "stop", detail="stop file present")
                 return
+            if refresh_pending:
+                # The previous pass's 401 refresh, deferred past the
+                # backoff sleep so this retry is a fresh-auth attempt.
+                # Runs before start = clock() so the refresh does not
+                # inflate the poll duration (a slow refresh would
+                # otherwise log a poll_slow for a fast poll).
+                _refresh_auth(source)
+                refresh_pending = False
             start = clock()
             backoff: float | None = None
             try:
@@ -1053,8 +1098,10 @@ def run(
                 if is_auth_error(e):
                     # Transient until proven otherwise: a gateway flap or a
                     # token mid-rotation 401s once and recovers. Retry with
-                    # a fresh auth attempt (the adapter re-fetches its
-                    # credential first); exit only after
+                    # a fresh auth attempt: the adapter re-fetches its
+                    # credential after the backoff sleep, just before the
+                    # retry attempt (refresh_pending, consumed at the top
+                    # of the next pass); exit only after
                     # max_consecutive_auth_failures in a row, so a truly
                     # dead credential still surfaces.
                     # A 401 does not touch the general `failures` budget.
@@ -1079,7 +1126,7 @@ def run(
                         write_error(config, "auth", _redact_auth_value(str(e)))
                         log("error", "auth_error", detail="exiting - check the credential")
                         raise SystemExit(1) from None
-                    _refresh_auth(source)
+                    refresh_pending = True
                 else:
                     failures += 1
                     # First failure sleeps backoff_steps[0], not the cap.

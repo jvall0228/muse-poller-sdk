@@ -256,6 +256,16 @@ def test_redact_auth_value():
     assert _redact_auth_value("api-key: hunter2hunter2") == "api-key: <redacted>"
     assert _redact_auth_value("slack: invalid_auth") == "slack: invalid_auth"
     assert _redact_auth_value("token 401 expired") == "token 401 expired"
+    # A bare surrogate or Slack token with no label is masked too: a
+    # refresh error echoing client stderr can carry one unlabelled.
+    assert _redact_auth_value("surrogate hsurr:AbCdEfGh0123456789abcdefg expired") == \
+        "surrogate <redacted> expired"
+    assert _redact_auth_value("token xoxb-123456789012-1234567890123-AbCdEfGh failed") == \
+        "token <redacted> failed"
+    assert _redact_auth_value("token xoxp-123456789012-1234567890123-AbCdEfGh failed") == \
+        "token <redacted> failed"
+    assert _redact_auth_value("token xoxe-123456789012-1234567890123-AbCdEfGh failed") == \
+        "token <redacted> failed"
     assert len(_redact_auth_value("x" * 600)) == 500  # truncated
 
 
@@ -279,8 +289,8 @@ def test_auth_config_validation_and_defaults(tmp_path):
 
 def test_401_refresh_called_before_retry(tmp_path):
     # The retry must be a fresh-auth attempt: after the 401 the daemon
-    # asks the adapter to re-fetch its credential, before the retry sleep.
-    # A good poll refreshes nothing.
+    # asks the adapter to re-fetch its credential, after the backoff
+    # sleep and before the retry attempt. A good poll refreshes nothing.
     cfg = make_config(tmp_path, max_failures=5, poll_secs=5, call_timeout_secs=5,
                       backoff_steps_secs=[10, 20], thread_sweep_per_poll=0)
     src = FakeSource()
@@ -384,6 +394,144 @@ def test_401_async_refresh_is_logged_not_awaited(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "coroutine was never awaited" not in err
     events = [json.loads(x) for x in err.splitlines()]
+    failed_refresh = [e for e in events if e["event"] == "auth_refresh_failed"]
+    assert len(failed_refresh) == 1
+    assert "must be synchronous" in failed_refresh[0]["error"]
+
+
+def test_401_failed_refresh_keeps_poll_failed_last_during_backoff(tmp_path, monkeypatch):
+    # Duet review (PR #15): the watchdog's log_backoff() reads only the
+    # last log line and requires poll_failed — a failed refresh logging
+    # auth_refresh_failed after poll_failed makes a backing-off daemon
+    # read as hung, and the watchdog kills it once the heartbeat goes
+    # stale. The refresh runs after the backoff sleep now, so during the
+    # sleep the last line is still poll_failed. (The fleet registry entry
+    # currently has no heartbeat file, so the watchdog treats fleet as
+    # process-only — but the discord/varisia pollers do, and the
+    # invariant is the template's, not one instance's.)
+    cfg = make_config(tmp_path, max_failures=5, thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+    src.refresh_error = SourceError("refresh exploded", status=401)
+    events = []
+    orig_log = daemon.log
+
+    def spy(level, event, **fields):
+        events.append(event)
+        return orig_log(level, event, **fields)
+
+    monkeypatch.setattr(daemon, "log", spy)
+    last_at_sleep = []
+
+    def sleep(s):
+        # Snapshot the last log line at the moment the backoff sleep
+        # starts: that is the line the watchdog reads during the sleep.
+        last_at_sleep.append(events[-1] if events else None)
+        if len(last_at_sleep) == 2:
+            src.recover("c1")
+
+    run(cfg, src, max_polls=3, sleep=sleep)
+    assert last_at_sleep == ["poll_failed", "poll_failed"]
+    # The refresh did fail (twice) — it just never gets the last word
+    # during a backoff.
+    assert events.count("auth_refresh_failed") == 2
+    assert src.refresh_calls == ["refresh", "refresh"]
+
+
+class _RotatingTokenSource:
+    """Minimal source whose credential lives in a mutable holder, so the
+    test can rotate it mid-sleep and see which value the retry presents.
+    `fetch` returns no items (only the presented token matters)."""
+
+    def __init__(self, holder):
+        self.holder = holder
+        self.current = holder["token"]
+        self.presented = []
+        self.fail_next = True
+
+    def refresh_auth(self):
+        self.current = self.holder["token"]
+
+    def fetch(self, channel, since):
+        self.presented.append(self.current)
+        if self.fail_next:
+            raise SourceError("token expired", status=401)
+        return []
+
+    def is_new(self, item, since):
+        return False
+
+    def cursor_of(self, item):
+        return "0"
+
+    def to_queue_item(self, channel, item):
+        return {}
+
+
+def test_401_retry_uses_token_rotated_during_backoff(tmp_path):
+    # Duet review (PR #15): the refresh ran before the backoff sleep, so
+    # the retry presented a credential read up to 60s earlier — a token
+    # that rotated mid-sleep was missed until the next 401. The refresh
+    # now runs after the sleep, so the retry presents the newest token.
+    cfg = make_config(tmp_path, max_failures=5, poll_secs=5, call_timeout_secs=5,
+                      backoff_steps_secs=[10, 20], thread_sweep_per_poll=0)
+    holder = {"token": "old-token"}
+    src = _RotatingTokenSource(holder)
+
+    def sleep(s):
+        holder["token"] = "new-token"  # rotation lands during the backoff
+        src.fail_next = False
+
+    run(cfg, src, max_polls=2, sleep=sleep)
+    assert src.presented == ["old-token", "new-token"]
+
+
+def test_401_failed_refresh_with_bare_token_is_redacted(tmp_path, capsys):
+    # Duet review (PR #15): a refresh error echoing client stderr can
+    # carry a bare hsurr: surrogate or xoxb- token; neither may reach
+    # the log.
+    cfg = make_config(tmp_path, max_failures=5, thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+    src.refresh_error = SourceError(
+        "gateway stderr: surrogate hsurr:AbCdEfGh0123456789abcdefg "
+        "and xoxb-123456789012-1234567890123-AbCdEfGh", status=401)
+    with pytest.raises(SystemExit):
+        run(cfg, src, sleep=lambda s: None)
+    err = capsys.readouterr().err
+    assert "hsurr:AbCdEfGh0123456789abcdefg" not in err
+    assert "xoxb-123456789012-1234567890123-AbCdEfGh" not in err
+    events = [json.loads(x) for x in err.splitlines()]
+    failed_refresh = [e for e in events if e["event"] == "auth_refresh_failed"]
+    assert len(failed_refresh) == 2
+    assert all("<redacted>" in e["error"] for e in failed_refresh)
+
+
+def test_401_awaitable_refresh_is_logged_not_dropped(tmp_path, capsys):
+    # Duet review (PR #15): inspect.iscoroutine misses other awaitables
+    # (a Future, a Task, a custom __await__) — the old check silently
+    # dropped them as a successful refresh. Any awaitable is a contract
+    # violation, logged as a failed refresh; only a coroutine is closed.
+    cfg = make_config(tmp_path, max_failures=5, poll_secs=5, call_timeout_secs=5,
+                      backoff_steps_secs=[10, 20], thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+
+    class _Awaitable:
+        def __await__(self):
+            yield from ()
+
+    src.refresh_auth = lambda: _Awaitable()  # type: ignore[method-assign]
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        src.recover("c1")
+
+    run(cfg, src, max_polls=2, sleep=sleep)
+    assert sleeps == [15]
+    assert len(src.calls) == 2
+    events = [json.loads(x) for x in capsys.readouterr().err.splitlines()]
     failed_refresh = [e for e in events if e["event"] == "auth_refresh_failed"]
     assert len(failed_refresh) == 1
     assert "must be synchronous" in failed_refresh[0]["error"]

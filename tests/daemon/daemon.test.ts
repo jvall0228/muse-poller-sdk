@@ -223,18 +223,20 @@ test("401 log fields and redaction", async () => {
     if (sleeps.length === 1) {
       src.fail("c1", 401, "expired",
         { wwwAuthenticate: 'Bearer realm="api", error="invalid_token"',
-          body: '{"error": "invalid_auth", "token": "sk-live-0123456789abcdef"}' });
+          body: '{"error": "invalid_auth", "token": "sk-live-0123456789abcdef", "detail": "hsurr:AbCdEfGh0123456789abcdefg xoxb-123456789012-1234567890123-AbCdEfGh"}' });
     } else if (sleeps.length === 2) src.recover("c1");
   } }));
   expect(result).toBe(0);
   expect(sleeps).toEqual([5000, 15000]); // poll interval, then the first auth backoff
   expect(JSON.stringify(logs)).not.toContain("sk-live-0123456789abcdef");
+  expect(JSON.stringify(logs)).not.toContain("hsurr:AbCdEfGh0123456789abcdefg");
+  expect(JSON.stringify(logs)).not.toContain("xoxb-123456789012-1234567890123-AbCdEfGh");
   const failed = logs.filter((l) => l.event === "poll_failed");
   expect(failed).toHaveLength(1);
   const f = failed[0];
   expect(f.status).toBe(401);
   expect(f.www_authenticate).toBe('Bearer realm="api", error="invalid_token"');
-  expect(f.body).toBe('{"error": "invalid_auth", "token": "<redacted>"}');
+  expect(f.body).toBe('{"error": "invalid_auth", "token": "<redacted>", "detail": "<redacted> <redacted>"}');
   expect(typeof f.uptime_secs).toBe("number");
   expect(f.uptime_secs).toBeGreaterThanOrEqual(0);
   expect(typeof f.secs_since_last_good_poll).toBe("number");
@@ -261,8 +263,8 @@ test("auth config validation and defaults", () => {
 
 test("a 401 refreshes the credential before the retry", async () => {
   // The retry must be a fresh-auth attempt: after the 401 the daemon asks
-  // the adapter to re-fetch its credential, before the retry sleep. A good
-  // cycle refreshes nothing.
+  // the adapter to re-fetch its credential, after the backoff sleep and
+  // before the retry attempt. A good cycle refreshes nothing.
   const c = cfg({ max_failures: 5, poll_secs: 5, call_timeout_secs: 5, backoff_steps_secs: [10, 20],
     thread_sweep_per_poll: 0, channels: [{ id: "c1", name: "team-queue" }] });
   const src = new FakeSource();
@@ -334,6 +336,146 @@ test("a failing refresh is logged and the 401 ladder continues", async () => {
   expect(failedRefresh).toHaveLength(2);
   expect(failedRefresh.every((l) => l.error === "refresh exploded")).toBe(true);
   expect(logs.at(-1)!.event).toBe("auth_error");
+});
+
+test("a failed refresh keeps poll_failed as the last line during the backoff", async () => {
+  // Duet review (PR #15): the watchdog's log_backoff() reads only the
+  // last log line and requires poll_failed — a failed refresh logging
+  // auth_refresh_failed after poll_failed makes a backing-off daemon
+  // read as hung, and the watchdog kills it once the heartbeat goes
+  // stale. The refresh runs after the backoff sleep now, so during the
+  // sleep the last line is still poll_failed. (withLogs only returns the
+  // lines after the run, so this test intercepts stderr live and
+  // snapshots the last event at each sleep.)
+  const c = cfg({ max_failures: 5, thread_sweep_per_poll: 0,
+    channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.fail("c1", 401, "expired");
+  src.refreshError = new daemon.SourceError("refresh exploded", 401);
+  const seen: string[] = [];
+  const orig = process.stderr.write.bind(process.stderr);
+  (process.stderr as any).write = (s: string | Uint8Array) => {
+    for (const line of String(s).split("\n").filter(Boolean)) {
+      try { seen.push(JSON.parse(line).event); } catch { /* non-JSON line */ }
+    }
+    return true;
+  };
+  const lastAtSleep: (string | undefined)[] = [];
+  try {
+    await daemon.run(c, src, { maxPolls: 3, sleep: async () => {
+      lastAtSleep.push(seen.at(-1));
+      if (lastAtSleep.length === 2) src.recover("c1");
+    } });
+  } finally {
+    (process.stderr as any).write = orig;
+  }
+  expect(lastAtSleep).toEqual(["poll_failed", "poll_failed"]);
+  // The refresh did fail (twice) — it just never gets the last word
+  // during a backoff.
+  expect(seen.filter((e) => e === "auth_refresh_failed")).toHaveLength(2);
+  expect(src.refreshCalls).toEqual(["refresh", "refresh"]);
+});
+
+/** Minimal source whose credential lives in a mutable holder, so the
+ *  test can rotate it mid-sleep and see which value the retry presents. */
+class RotatingTokenSource implements daemon.Source {
+  current: string;
+  presented: string[] = [];
+  failNext = true;
+  constructor(private holder: { token: string }) {
+    this.current = holder.token;
+  }
+  refreshAuth(): void {
+    this.current = this.holder.token;
+  }
+  async fetch(): Promise<daemon.Item[]> {
+    this.presented.push(this.current);
+    if (this.failNext) throw new daemon.SourceError("token expired", 401);
+    return [];
+  }
+  isNew(): boolean { return false; }
+  cursorOf(): string { return "0"; }
+  toQueueItem(_channel: daemon.Channel, item: daemon.Item): daemon.Item { return item; }
+}
+
+test("a 401 retry uses the token rotated during the backoff", async () => {
+  // Duet review (PR #15): the refresh ran before the backoff sleep, so
+  // the retry presented a credential read up to 60s earlier — a token
+  // that rotated mid-sleep was missed until the next 401. The refresh
+  // now runs after the sleep, so the retry presents the newest token.
+  const c = cfg({ max_failures: 5, poll_secs: 5, call_timeout_secs: 5, backoff_steps_secs: [10, 20],
+    thread_sweep_per_poll: 0, channels: [{ id: "c1", name: "team-queue" }] });
+  const holder = { token: "old-token" };
+  const src = new RotatingTokenSource(holder);
+  const result = await daemon.run(c, src, { maxPolls: 2, sleep: async () => {
+    holder.token = "new-token"; // rotation lands during the backoff
+    src.failNext = false;
+  } });
+  expect(result).toBe(0);
+  expect(src.presented).toEqual(["old-token", "new-token"]);
+});
+
+test("a failed refresh carrying a bare token is redacted in the log", async () => {
+  // Duet review (PR #15): a refresh error echoing client stderr can
+  // carry a bare hsurr: surrogate or xoxb- token; neither may reach
+  // the log.
+  const c = cfg({ max_failures: 5, thread_sweep_per_poll: 0,
+    channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.fail("c1", 401, "expired");
+  src.refreshError = new daemon.SourceError(
+    "gateway stderr: surrogate hsurr:AbCdEfGh0123456789abcdefg "
+    + "and xoxb-123456789012-1234567890123-AbCdEfGh", 401);
+  const { result, logs } = await withLogs(() =>
+    daemon.run(c, src, { sleep: async () => {} }));
+  expect(result).toBe(1);
+  expect(JSON.stringify(logs)).not.toContain("hsurr:AbCdEfGh0123456789abcdefg");
+  expect(JSON.stringify(logs)).not.toContain("xoxb-123456789012-1234567890123-AbCdEfGh");
+  const failedRefresh = logs.filter((l) => l.event === "auth_refresh_failed");
+  expect(failedRefresh).toHaveLength(2);
+  expect(failedRefresh.every((l) => String(l.error).includes("<redacted>"))).toBe(true);
+});
+
+test("a refreshAuth that returns a rejecting promise is logged and the ladder continues", async () => {
+  // Duet review (PR #15): the sync throw is covered; a rejecting promise
+  // takes the same path through refreshSourceAuth (TS awaits it). No
+  // behavior change — this is coverage for the path the fleet adapter
+  // would take in TS.
+  const c = cfg({ max_failures: 5, poll_secs: 5, call_timeout_secs: 5, backoff_steps_secs: [10, 20],
+    thread_sweep_per_poll: 0, channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.fail("c1", 401, "expired");
+  src.refreshAuth = async () => {
+    src.refreshCalls.push("refresh");
+    throw new daemon.SourceError("refresh exploded", 401);
+  };
+  const sleeps: number[] = [];
+  const { result, logs } = await withLogs(() => daemon.run(c, src, { maxPolls: 2, sleep: async (ms) => {
+    sleeps.push(ms);
+    src.recover("c1"); // the retry's fresh auth attempt succeeds
+  } }));
+  expect(result).toBe(0);
+  expect(sleeps).toEqual([15000]);
+  expect(src.calls).toHaveLength(2);
+  expect(src.refreshCalls).toEqual(["refresh"]);
+  const failedRefresh = logs.filter((l) => l.event === "auth_refresh_failed");
+  expect(failedRefresh).toHaveLength(1);
+  expect(failedRefresh[0].error).toBe("refresh exploded");
+});
+
+test("redactAuthValue masks bare surrogates and Slack tokens", () => {
+  // Duet review (PR #15): a bare token with no label must not reach the
+  // log. Mirrors the Python unit test; the labeled cases stay covered
+  // by "401 log fields and redaction".
+  expect(daemon.redactAuthValue(null)).toBe(undefined);
+  expect(daemon.redactAuthValue("Bearer xoxb-123456789012-1234567890123-AbCdEfGh")).toBe("Bearer <redacted>");
+  expect(daemon.redactAuthValue('Bearer realm="api", error="invalid_token"')).toBe('Bearer realm="api", error="invalid_token"');
+  expect(daemon.redactAuthValue('{"token": "sk-live-0123456789abcdef"}')).toBe('{"token": "<redacted>"}');
+  expect(daemon.redactAuthValue("surrogate hsurr:AbCdEfGh0123456789abcdefg expired")).toBe("surrogate <redacted> expired");
+  expect(daemon.redactAuthValue("token xoxb-123456789012-1234567890123-AbCdEfGh failed")).toBe("token <redacted> failed");
+  expect(daemon.redactAuthValue("token xoxp-123456789012-1234567890123-AbCdEfGh failed")).toBe("token <redacted> failed");
+  expect(daemon.redactAuthValue("token xoxe-123456789012-1234567890123-AbCdEfGh failed")).toBe("token <redacted> failed");
+  expect(daemon.redactAuthValue("x".repeat(600))!.length).toBe(500);
 });
 
 test("a second instance is refused; a stale pidfile is replaced", async () => {
