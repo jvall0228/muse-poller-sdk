@@ -65,7 +65,7 @@ def test_http_loopback_endpoint_allowed(tmp_path):
 
 
 def test_endpoint_with_userinfo_refused(tmp_path):
-    raw = dict(BASE, endpoint="https://user:pass@gateway.example.com/mcp")
+    raw = dict(BASE, endpoint="https://user:pass@example.com/mcp")
     with pytest.raises(SettingsError) as ei:
         load_settings(write_settings(tmp_path, raw))
     assert "pass" not in str(ei.value)  # values are never echoed
