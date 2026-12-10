@@ -107,6 +107,19 @@ class SlackSource:
             raise ConfigError(
                 "gateway adapter: bot_id is required "
                 "(adapter_options.bot_id or settings target.bot_id)")
+        # The poller config's channels are known here, so a channel
+        # outside the settings target list is a config error at
+        # startup (exit 2), not a per-cycle poll failure. The per-call
+        # _check_channel stays as a backstop.
+        allowed = self.settings.target.channel_ids
+        if allowed:
+            off_list = [c.id for c in config.channels
+                        if c.id not in allowed]
+            if off_list:
+                raise ConfigError(
+                    "gateway adapter: poller config channel(s) not in "
+                    "the settings target channel list: "
+                    + ", ".join(off_list))
         here = Path(__file__).resolve().parent
         self.client = os.path.expanduser(
             str(opts.get("client") or here / "gateway_client.py"))

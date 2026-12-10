@@ -11,7 +11,7 @@ Auth modes (settings `auth.mode`):
   bearer    - `Authorization: Bearer <token>`, the token read once at
               startup from the env var or file the settings name.
   surrogate - a local credential helper module (`dynamic_credentials`,
-              found via settings `auth.module_path` or the default
+              found via settings `auth.module_path`, else the import
               path) attaches a surrogate for settings `auth.provider`,
               restricted to the endpoint host.
   none      - no auth header (a local or already-authenticated gateway).

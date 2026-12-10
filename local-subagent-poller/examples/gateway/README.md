@@ -73,7 +73,7 @@ deployment adopts when its source sits behind such a gateway.
   once at client startup; the adapter respawns the client on a 401, so
   a rotated token is picked up by the retry), `surrogate` (a local
   credential helper module named `dynamic_credentials`, found via
-  `auth.module_path` or the default path, attaches a surrogate for
+  `auth.module_path` else the import path, attaches a surrogate for
   `auth.provider` restricted to the endpoint host), or `none`.
 - `tools.read_channel` / `tools.read_thread` — the gateway's read tool
   names (required). `extra_read_tools` are also answerable in serve
