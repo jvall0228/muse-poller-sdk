@@ -530,3 +530,18 @@ def test_bot_id_comes_from_settings_target(fake_client):
     src = fake_client.source()
     assert src.bot_id == BOT
     assert src.is_new({"ts": "2", "user": BOT}, "1") is False
+
+
+def test_missing_settings_fails_fast_as_config_error(fake_client, tmp_path):
+    from daemon import ConfigError
+    raw = {
+        "name": "queue", "state_dir_name": "queue",
+        "stop_file_name": "queue-stop", "poll_secs": 60,
+        "poll_jitter_secs": 5, "backoff_steps_secs": [60],
+        "slow_call_secs": 10, "call_timeout_secs": 30, "max_failures": 5,
+        "channels": [CH], "adapter": "gateway_slack_adapter",
+        "adapter_options": {"settings": str(tmp_path / "nope.json"),
+                            "client": str(fake_client.client_path)},
+    }
+    with pytest.raises(ConfigError):
+        SlackSource(Config(**raw))

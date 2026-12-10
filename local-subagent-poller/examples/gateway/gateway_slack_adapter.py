@@ -79,8 +79,8 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from daemon import Channel, Config, SourceError
-from gateway_settings import load_settings
+from daemon import Channel, Config, ConfigError, SourceError
+from gateway_settings import SettingsError, load_settings
 
 _THREAD_PAGE = 100  # gateway read_thread limit (max)
 
@@ -95,12 +95,16 @@ class SlackSource:
     def __init__(self, config: Config):
         opts = config.adapter_options
         # Settings load at construction: a missing/invalid target config
-        # fails fast at startup, not as a failed poll every cycle.
-        self.settings = load_settings(
-            str(opts["settings"]) if opts.get("settings") else None)
+        # fails fast at startup (ConfigError, daemon exit 2), not as a
+        # failed poll every cycle.
+        try:
+            self.settings = load_settings(
+                str(opts["settings"]) if opts.get("settings") else None)
+        except SettingsError as e:
+            raise ConfigError(str(e)) from None
         self.bot_id = str(opts.get("bot_id") or self.settings.target.bot_id)
         if not self.bot_id:
-            raise SourceError(
+            raise ConfigError(
                 "gateway adapter: bot_id is required "
                 "(adapter_options.bot_id or settings target.bot_id)")
         here = Path(__file__).resolve().parent
