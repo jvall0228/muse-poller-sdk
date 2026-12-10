@@ -308,3 +308,545 @@ test("CLI: missing config exits 2 with a JSON error", () => {
   expect(r.status).toBe(2);
   expect(JSON.parse(r.stderr.trim().split("\n").at(-1)!).event).toBe("config_error");
 });
+
+// --- thread-reply sweep ---
+
+// Adapter without thread support: hides the inherited fetchThread.
+class NoThreadSource extends FakeSource {
+  override fetchThread = undefined as unknown as FakeSource["fetchThread"];
+}
+const threadsState = (c: daemon.Config) => {
+  const p = join(sd(c), "threads.json");
+  return existsSync(p) ? readJson(p).channels : null;
+};
+const oneChannel = () => cfg({ channels: [{ id: "c1", name: "team-queue" }] });
+
+test("thread reply queued with thread_ts, no duplicates on re-poll", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src); // baseline
+  const parent = src.push("c1", "task");
+  await run1(c, src); // parent queued + registered
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+  src.pushReply(parent.id as string, "follow-up");
+  src.pushReply(parent.id as string, "second reply", "bob");
+  await run1(c, src);
+  const lines = queue(c);
+  expect(lines.map((q) => q.text)).toEqual(["task", "follow-up", "second reply"]);
+  expect(lines[1].thread_ts).toBe(parent.id);
+  expect(lines[2].thread_ts).toBe(parent.id);
+  expect(threadsState(c).c1[parent.id as string].last_reply).toBe("4");
+  await run1(c, src); // no duplicates on re-poll
+  expect(queue(c)).toHaveLength(3);
+});
+
+test("thread baseline queues nothing", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  const parent = src.push("c1", "task");
+  src.pushReply(parent.id as string, "already here");
+  await run1(c, src); // baseline: both are history
+  expect(queue(c)).toEqual([]);
+  src.pushReply(parent.id as string, "new reply");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["new reply"]);
+});
+
+test("thread bot replies filtered", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "from bot", "bot");
+  src.pushReply(parent.id as string, "from alice");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "from alice"]);
+});
+
+test("thread parent gaining its first reply late", async () => {
+  // The registration rule: a parent with no replies when first seen must
+  // still be tracked, or its first reply (after it passes the cursor)
+  // is missed forever.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src); // queued, no replies yet
+  src.push("c1", "other"); // parent passes out of the fetch window
+  await run1(c, src);
+  src.pushReply(parent.id as string, "late first reply");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "other", "late first reply"]);
+});
+
+test("adapter without thread support behaves as before", async () => {
+  const c = oneChannel();
+  const src = new NoThreadSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "never seen");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+  expect(threadsState(c)).toBeNull(); // no threads.json, no extra calls
+  expect(src.threadCalls).toEqual([]);
+});
+
+test("thread fetch failure skipped, cycle succeeds", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "reply");
+  src.failThread(parent.id as string, 500);
+  expect(await run1(c, src)).toBe(0); // skipped, cycle still ok
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+  expect(typeof readJson(join(sd(c), "last-seen.json")).polled_at).toBe("string");
+  src.recoverThread(parent.id as string);
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "reply"]);
+});
+
+test("thread fetch 401 exits with an auth marker", async () => {
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "reply");
+  src.failThread(parent.id as string, 401, "token expired");
+  expect(await run1(c, src)).toBe(1);
+  expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+});
+
+test("thread config validation fails fast", () => {
+  const bad: Array<Record<string, unknown>> = [
+    { thread_sweep_per_poll: -1 }, { thread_sweep_per_poll: 1.5 },
+    { thread_retention_days: 0 }, { thread_retention_days: Number.NaN },
+    { thread_retention_days: Number.POSITIVE_INFINITY },
+    { max_tracked_threads: 0 },
+  ];
+  for (const over of bad) expect(() => cfg(over)).toThrow(daemon.ConfigError);
+});
+
+test("thread pruning by retention", async () => {
+  const c = oneChannel();
+  mkdirSync(sd(c), { recursive: true });
+  const old = new Date(Date.now() - 30 * 86400 * 1000).toISOString();
+  const now = new Date().toISOString();
+  writeFileSync(join(sd(c), "threads.json"), JSON.stringify({ channels: { c1: {
+    "1": { last_reply: "1", last_checked: old, last_activity: old },
+    "2": { last_reply: "2", last_checked: now, last_activity: now },
+  } } }));
+  await run1(c, new FakeSource());
+  expect(Object.keys(threadsState(c).c1)).toEqual(["2"]);
+});
+
+test("thread sweep budget round-robin", async () => {
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }], thread_sweep_per_poll: 1 });
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const a = src.push("c1", "a");
+  const b = src.push("c1", "b");
+  await run1(c, src); // both queued; one thread swept
+  await run1(c, src); // the other swept
+  src.pushReply(a.id as string, "reply a");
+  src.pushReply(b.id as string, "reply b");
+  // Budget 1: at most one reply per poll, and both arrive within a few
+  // polls. The exact order depends on millisecond timestamp ties between
+  // back-to-back test polls (production polls are seconds apart, so ties
+  // don't occur there), so the test asserts the budget and eventual
+  // delivery, not which reply lands first.
+  const before = queue(c).length;
+  for (let polls = 0; polls < 8 && queue(c).length < before + 2; polls++) {
+    const n = queue(c).length;
+    await run1(c, src);
+    expect(queue(c).length - n).toBeLessThanOrEqual(1); // budget respected
+  }
+  expect(queue(c).map((q) => q.text).sort()).toEqual(["a", "b", "reply a", "reply b"]);
+});
+
+class ParentLeakingSource extends FakeSource {
+  // Hostile adapter: fetchThread returns the parent itself (violating the
+  // contract). The daemon must skip it, not queue the parent again.
+  override async fetchThread(channel: daemon.Channel, parentCursor: string, since: string): Promise<daemon.Item[]> {
+    const parent = (this.items[channel.id] ?? []).find((i) => String(i.id) === parentCursor)!;
+    return [parent, ...(await super.fetchThread(channel, parentCursor, since))];
+  }
+}
+
+test("thread parent returned by fetch is skipped", async () => {
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new ParentLeakingSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src); // parent queued + registered
+  src.pushReply(parent.id as string, "follow-up");
+  await run1(c, src);
+  // The parent itself must not be re-queued; only the reply lands.
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "follow-up"]);
+});
+
+test("thread corrupt state starts empty, never re-queues", async () => {
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "follow-up");
+  await run1(c, src); // reply queued
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "follow-up"]);
+  // Corrupt the thread state on disk, then poll again: the daemon must
+  // keep polling and must not re-queue the history it forgot.
+  writeFileSync(join(sd(c), "threads.json"), "{not json");
+  src.push("c1", "later");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "follow-up", "later"]);
+});
+
+class ParentLeakingSourceTS extends FakeSource {
+  // Hostile adapter: fetchThread returns the parent itself (violating the
+  // contract). The daemon must skip it, not queue the parent again.
+  override async fetchThread(channel: daemon.Channel, parentCursor: string, since: string): Promise<daemon.Item[]> {
+    const parent = (this.items[channel.id] ?? []).find((i) => String(i.id) === parentCursor)!;
+    return [parent, ...(await super.fetchThread(channel, parentCursor, since))];
+  }
+}
+
+test("thread baseline excludes parent leaked by fetch", async () => {
+  // Review B1: the baseline must exclude the parent first, or history
+  // re-queues as new work.
+  const c = oneChannel();
+  const src = new ParentLeakingSourceTS();
+  const parent = src.push("c1", "task");
+  src.pushReply(parent.id as string, "already here");
+  await run1(c, src); // baseline: both are history
+  expect(queue(c)).toEqual([]);
+  src.pushReply(parent.id as string, "new reply");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["new reply"]);
+});
+
+test("thread failing thread does not wedge sweep", async () => {
+  // Review S1: a permanently failing thread must rotate to the back of
+  // the round-robin instead of consuming the budget every poll.
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }], thread_sweep_per_poll: 1 });
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const a = src.push("c1", "a");
+  const b = src.push("c1", "b");
+  await run1(c, src); // both queued; one swept
+  await run1(c, src); // the other swept
+  // Fail whichever of a/b was checked least recently (the one the sweep
+  // would fetch first) and put the reply on the other.
+  const state = threadsState(c).c1;
+  const failing = state[a.id as string].last_checked < state[b.id as string].last_checked ? a : b;
+  const healthy = failing === a ? b : a;
+  src.failThread(failing.id as string, 500);
+  src.pushReply(healthy.id as string, "reply healthy");
+  for (let i = 0; i < 6; i++) {
+    await run1(c, src);
+    if (queue(c).some((q) => q.text === "reply healthy")) break;
+  }
+  expect(queue(c).some((q) => q.text === "reply healthy")).toBe(true);
+});
+
+test("thread removed channel does not wedge sweep", async () => {
+  // Review S2: entries for a channel that left the config must not
+  // consume the budget, and prune must drop them at once.
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }, { id: "c2", name: "other" }], thread_sweep_per_poll: 1 });
+  const src = new FakeSource();
+  src.push("c1", "seed1");
+  src.push("c2", "seed2");
+  await run1(c, src); // baseline both
+  src.push("c1", "a");
+  const b = src.push("c2", "b");
+  await run1(c, src); // both queued + registered
+  // b registers live (last_reply is set at registration), so a reply
+  // pushed before its first sweep fetch queues instead of baselining away.
+  for (let i = 0; i < 6; i++) {
+    if (threadsState(c).c2?.[b.id as string]?.last_reply != null) break;
+    await run1(c, src);
+  }
+  expect(threadsState(c).c2[b.id as string].last_reply).not.toBeNull();
+  const c2 = cfg({ channels: [{ id: "c2", name: "other" }], thread_sweep_per_poll: 1 });
+  src.pushReply(b.id as string, "reply b");
+  for (let i = 0; i < 6; i++) {
+    await run1(c2, src);
+    if (queue(c2).some((q) => q.text === "reply b")) break;
+  }
+  expect(queue(c2).some((q) => q.text === "reply b")).toBe(true);
+  expect(threadsState(c2)).not.toHaveProperty("c1");
+});
+
+test("thread sweep skipped on all-channels-failed cycle", async () => {
+  // Review S3: a failed cycle saves no thread state, so replies queued
+  // by the sweep during it would re-queue on the next poll.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src); // task queued + registered
+  src.pushReply(parent.id as string, "reply");
+  src.fail("c1", 500);
+  await run1(c, src); // channel fails; sweep must not run
+  await run1(c, src); // still failing; still nothing
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+  src.recover("c1");
+  await run1(c, src); // reply queued once
+  await run1(c, src); // no duplicate
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "reply"]);
+});
+
+class PoisonIsNewSourceTS extends FakeSource {
+  // Adapter whose isNew throws on one reply: the sweep must skip that
+  // thread with a warn, not fail the poll (review S4).
+  override isNew(item: daemon.Item, since: string | undefined): boolean {
+    if (item.text === "bad") throw new Error("poison reply");
+    return super.isNew(item, since);
+  }
+}
+
+test("thread poison reply skips thread not poll", async () => {
+  const c = oneChannel();
+  const src = new PoisonIsNewSourceTS();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "bad");
+  src.pushReply(parent.id as string, "good");
+  src.push("c1", "later");
+  await run1(c, src); // poll must succeed
+  await run1(c, src); // no duplicates either
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "later"]);
+});
+
+test("dry run skips thread sweep", async () => {
+  // Review N2: a dry run writes no thread state and makes no thread calls.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "reply");
+  const callsBefore = src.threadCalls.length;
+  const threadsBefore = readFileSync(join(sd(c), "threads.json"), "utf8");
+  await daemon.run(c, src, { dryRun: true });
+  expect(src.threadCalls.length).toBe(callsBefore);
+  expect(readFileSync(join(sd(c), "threads.json"), "utf8")).toBe(threadsBefore);
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+});
+
+// --- Duet review round (PR #13, Dec 7) ---
+
+test("thread upgrade seed tracks pre-upgrade parents", async () => {
+  // Duet #2 (blocker): sweep off, post parent, upgrade with sweep on
+  // (threads.json missing), push a reply, 20 polls: the reply must queue.
+  const off = cfg({ channels: [{ id: "c1", name: "team-queue" }], thread_sweep_per_poll: 0 });
+  const on = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(off, src); // baseline, sweep off
+  const parent = src.push("c1", "pre-upgrade task");
+  await run1(off, src); // queued, no threads.json
+  expect(existsSync(join(sd(on), "threads.json"))).toBe(false);
+  await run1(on, src); // upgrade: seed runs
+  expect(existsSync(join(sd(on), "threads.json"))).toBe(true);
+  src.pushReply(parent.id as string, "upgrade-era reply");
+  for (let i = 0; i < 20; i++) await run1(on, src);
+  expect(queue(on).map((q) => q.text)).toContain("upgrade-era reply");
+});
+
+test("thread live parent queues reply waiting a poll", async () => {
+  // Duet #3: 4 parents in one poll (budget 3); the oldest waits a poll,
+  // and a reply landing before its first sweep must still queue.
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }], thread_sweep_per_poll: 3 });
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parents = [0, 1, 2, 3].map((i) => src.push("c1", `task ${i}`));
+  await run1(c, src);
+  src.pushReply(parents[0].id as string, "reply to oldest");
+  for (let i = 0; i < 3; i++) await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toContain("reply to oldest");
+});
+
+test("thread fetch receives since", async () => {
+  // Duet #4: fetchThread takes since (= last_reply); the daemon passes
+  // the parent cursor for a live parent and the advanced cursor after.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src); // registered live
+  expect(src.threadCalls).toContainEqual([String(parent.id), String(parent.id)]);
+  const first = src.pushReply(parent.id as string, "first");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "first"]);
+  await run1(c, src); // nothing new, no duplicate
+  expect(queue(c)).toHaveLength(2);
+  // The next sweep asks from the new last_reply, not from the beginning.
+  expect(src.threadCalls).toContainEqual([String(parent.id), String(first.id)]);
+});
+
+test("thread pruning warns with counts", async () => {
+  // Duet #5: a prune must be visible, with counts, not silent.
+  const c = oneChannel();
+  mkdirSync(sd(c), { recursive: true });
+  const old = new Date(Date.now() - 30 * 86400 * 1000).toISOString();
+  const now = new Date().toISOString();
+  writeFileSync(join(sd(c), "threads.json"), JSON.stringify({ channels: { c1: {
+    "1": { last_reply: "1", last_checked: old, last_activity: old },
+    "2": { last_reply: "2", last_checked: now, last_activity: now },
+  } } }));
+  const { logs } = await withLogs(() => run1(c, new FakeSource()));
+  expect(Object.keys(threadsState(c).c1)).toEqual(["2"]);
+  const pruned = logs.filter((l) => l.event === "threads_pruned");
+  expect(pruned).toHaveLength(1);
+  expect(pruned[0].retention).toBe(1);
+  expect(pruned[0].remaining).toBe(1);
+});
+
+test("thread 401 exit saves threads, no duplicate", async () => {
+  // Duet #6: threads.json is saved before the 401 exit, so a reply
+  // appended in that poll is not re-queued after the restart.
+  const c = cfg({ channels: [{ id: "c1", name: "team-queue" }], thread_sweep_per_poll: 3 });
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const a = src.push("c1", "task A");
+  const b = src.push("c1", "task B");
+  await run1(c, src); // both queued + tracked
+  const reply = src.pushReply(a.id as string, "reply A");
+  src.failThread(b.id as string, 401, "token expired");
+  // Order the sweep so A is fetched before B raises: stamp A least-recently-checked.
+  const p = join(sd(c), "threads.json");
+  const state = readJson(p);
+  state.channels.c1[a.id as string].last_checked = "2026-01-01T00:00:00+00:00";
+  writeFileSync(p, JSON.stringify(state));
+  expect(await run1(c, src)).toBe(1);
+  expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+  expect(queue(c).map((q) => q.text)).toEqual(["task A", "task B", "reply A"]);
+  expect(threadsState(c).c1[a.id as string].last_reply).toBe(reply.id);
+  src.recoverThread(b.id as string);
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task A", "task B", "reply A"]);
+});
+
+test("thread fetch 404 drops parent", async () => {
+  // Nice-to-have (b): a deleted parent is dropped on not-found instead of
+  // warning on every rotation until retention prunes it.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "reply");
+  src.failThread(parent.id as string, 404, "thread_not_found");
+  const { logs } = await withLogs(() => run1(c, src)); // poll succeeds; parent dropped
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+  expect(threadsState(c).c1 ?? {}).not.toHaveProperty(parent.id as string);
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+  expect(logs.some((l) => l.event === "thread_parent_gone")).toBe(true);
+  expect(logs.some((l) => l.event === "thread_failed")).toBe(false);
+  await run1(c, src); // no warn loop, nothing re-queued
+  expect(queue(c).map((q) => q.text)).toEqual(["task"]);
+});
+
+test("thread broadcast echo queued once", async () => {
+  // Duet #1: a thread_broadcast echo shows in history and in the thread;
+  // it must queue exactly once (via the sweep), never as a top-level item
+  // and never as its own parent.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src); // task queued + registered
+  const echo = src.pushBroadcast("c1", parent.id as string, "broadcast reply");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "broadcast reply"]);
+  expect(src.threadCalls.some(([p]) => p === echo.id)).toBe(false);
+  expect(threadsState(c).c1[echo.id as string]).toBeUndefined();
+  await run1(c, src); // no duplicate
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "broadcast reply"]);
+});
+
+test("thread stray reply not queued", async () => {
+  // Duet #1: fetchThread keeps only true thread replies (thread_ts is
+  // the parent); a reply belonging to another thread never queues.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src);
+  src.pushReply(parent.id as string, "stray", "alice", "999");
+  src.pushReply(parent.id as string, "genuine");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "genuine"]);
+});
+
+test("thread seed on corrupt state re-registers", async () => {
+  // Duet #2, corrupt variant: unreadable threads.json seeds anew, so a
+  // reply landing after the corrupt poll still queues.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  await run1(c, src);
+  const parent = src.push("c1", "task");
+  await run1(c, src); // task queued + tracked
+  writeFileSync(join(sd(c), "threads.json"), "{not json");
+  await run1(c, src); // corrupt state seeds anew
+  src.pushReply(parent.id as string, "after corruption");
+  await run1(c, src);
+  expect(queue(c).map((q) => q.text)).toEqual(["task", "after corruption"]);
+});
+
+test("thread seed failure does not create state", async () => {
+  // Duet #2, hostile input: a failed seed must not create threads.json,
+  // or the next start would never re-seed.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  src.fail("c1", 500);
+  const { logs } = await withLogs(() => run1(c, src)); // seed fails, poll fails, no exit
+  expect(existsSync(join(sd(c), "threads.json"))).toBe(false);
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+  expect(logs.some((l) => l.event === "thread_seed_failed")).toBe(true);
+  src.recover("c1");
+  src.push("c1", "task");
+  await run1(c, src); // next start re-seeds
+  expect(existsSync(join(sd(c), "threads.json"))).toBe(true);
+});
+
+test("thread seed 401 exits", async () => {
+  // Duet #2, auth: a 401 during the seed exits cleanly like a poll 401 —
+  // and before any poll runs, so no poll_failed is logged.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  src.fail("c1", 401, "token expired");
+  const { result, logs } = await withLogs(() => run1(c, src));
+  expect(result).toBe(1);
+  expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+  expect(logs.some((l) => l.event === "poll_failed")).toBe(false);
+});

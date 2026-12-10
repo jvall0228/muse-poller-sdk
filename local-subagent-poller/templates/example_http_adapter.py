@@ -45,6 +45,15 @@ class HttpJsonSource:
         return body
 
     def is_new(self, item: dict[str, Any], since: str | None) -> bool:
+        # The thread sweep relies on this filtering by `since`: fetch_thread
+        # returns every reply newer than `since`, so a reply already queued must not
+        # count as new. (The channel loop is unaffected — fetch already
+        # filters by `since` there.)
+        # Cursor comparison is lexicographic: correct for fixed-width
+        # cursors like Slack ts; adapt it to your source's cursor ordering
+        # (variable-length numeric ids do not order lexicographically).
+        if since is not None and str(item["id"]) <= since:
+            return False
         return item.get("author_id") != self.self_id
 
     def cursor_of(self, item: dict[str, Any]) -> str:

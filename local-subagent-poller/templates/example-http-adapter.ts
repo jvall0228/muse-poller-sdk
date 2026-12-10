@@ -37,7 +37,15 @@ export function makeSource(config: Config): Source {
       if (!Array.isArray(body)) throw new SourceError("unexpected non-array response");
       return body as Item[];
     },
-    isNew: (item) => item.author_id !== selfId,
+    // The thread sweep relies on this filtering by `since`: fetchThread
+    // returns every reply newer than `since`, so a reply already queued must not count
+    // as new. (The channel loop is unaffected — fetch already filters by
+    // `since` there.)
+    // Cursor comparison is lexicographic: correct for fixed-width cursors
+    // like Slack ts; adapt it to your source's cursor ordering
+    // (variable-length numeric ids do not order lexicographically).
+    isNew: (item, since) =>
+      (since === undefined || String(item.id) > since) && item.author_id !== selfId,
     cursorOf: (item) => String(item.id),
     toQueueItem: (channel, item) => ({
       id: item.id,

@@ -36,6 +36,18 @@ Config (JSON; all times in seconds):
                        overrides the default)
   queue_lock_wait_secs optional, default 30: how long an append waits for
                        queue.lock before the poll counts as failed
+  thread_sweep_per_poll optional, default 3: max thread reads per poll cycle
+                       across all channels (0 disables the sweep). A thread
+                       read is one source call, bounded by call_timeout_secs,
+                       so the worst case a cycle grows is
+                       thread_sweep_per_poll * call_timeout_secs - size the
+                       budget so the typical cycle stays under poll_secs.
+  thread_retention_days optional, default 7: a tracked thread with no new
+                       replies for this long is forgotten (pruned); a prune
+                       logs a warn with counts, so a too-short retention is
+                       visible instead of discovered from a missed reply.
+  max_tracked_threads optional, default 100: cap on tracked parents across
+                       all channels; the oldest-quiet threads go first.
 
 Adapter contract (see `Source`): fetch(channel, since) returns items newest
 first; `since` is the channel cursor, or None when there is none yet (return
@@ -45,6 +57,23 @@ Raise SourceError(msg, status=...) on failure; rate-limit retry (prompt,
 here. Auth is judged on `status == 401` only, never on message text (ids,
 timestamps and URLs contain "401"). Extend is_auth_error with 403 only where
 the source documents it as an auth failure.
+
+Thread-reply sweep (optional): a source whose items have threads implements
+`fetch_thread(channel, parent_cursor, since)`; the daemon tracks every parent
+it sees in `threads.json` and, each poll, fetches a bounded number of them and
+queues new replies as queue items (same shape as top-level items, `thread_ts`
+set). An adapter without the method behaves exactly as before - no sweep, no
+`threads.json`, no extra calls. The sweep is why a reply inside a task's
+thread reaches the worker: channel history never returns thread replies, so
+without it a reply is invisible until someone flags it. `is_new` must filter
+by the `since` cursor, or the sweep re-queues replies it already queued.
+Delivery is at-least-once, not at-most-once: a parent from a live fetch
+starts at `last_reply = parent cursor`, so its first sweep queues every
+reply (duplicates beat misses — the worker reads the thread first and skips
+work already handled); only history or upgrade-seeded parents baseline.
+A crash between a queue append and the thread-state save re-queues the
+reply on the next poll, and the daemon persists thread state before every
+non-zero exit so a 401 does not lose an advance it already made.
 
 Credentials: read the source token from the environment or a secrets store
 inside the adapter - never hard-code it, never commit it, keep it out of
@@ -76,6 +105,7 @@ import fcntl
 import importlib
 import importlib.util
 import json
+import math
 import os
 import random
 import sys
@@ -123,6 +153,9 @@ class Config:
     adapter_options: dict[str, Any] = field(default_factory=dict)
     state_root: str = ""
     queue_lock_wait_secs: float = 30.0
+    thread_sweep_per_poll: int = 3
+    thread_retention_days: float = 7.0
+    max_tracked_threads: int = 100
     base_dir: str = "."
 
     @property
@@ -146,8 +179,10 @@ class Source(Protocol):
 
     def is_new(self, item: Item, since: str | None) -> bool:
         """Which items count as queue items. Filter the bot's own items and
-        any system items. `ts > since` alone is unsafe: it queues the bot's
-        own replies as new work."""
+        any system items, and filter by `since` (the thread sweep relies
+        on it: `fetch_thread` returns every reply newer than `since`, so a reply already
+        queued must not count as new). `ts > since` alone is unsafe: it
+        queues the bot's own replies as new work."""
         ...
 
     def cursor_of(self, item: Item) -> str:
@@ -160,17 +195,48 @@ class Source(Protocol):
         thread state) - a minimal shape forces a re-fetch per item."""
         ...
 
+    def fetch_thread(self, channel: Channel, parent_cursor: str, since: str) -> list[Item]:
+        """All replies to one parent newer than `since`, newest first, parent
+        excluded (the adapter strips it - e.g. Slack conversations.replies
+        returns the parent too; drop the message whose cursor is the parent
+        cursor). `since` is always a cursor: the parent's `last_reply` — the
+        parent cursor itself for a live parent (registered from a live
+        fetch) or a parent not yet baselined. The adapter
+        pages internally (e.g. `oldest=since`) until it has every reply
+        newer than `since`: one page stops delivering once a thread passes
+        a page, and the daemon advances `last_reply` past everything
+        returned, so a partial page would lose replies. Newest-first order
+        and `since` filtering are load-bearing: the baseline takes
+        replies[0] as the newest cursor, and the sweep re-queues history
+        if `since` is ignored. Keep only true thread replies (whose
+        thread cursor is the parent) - a `thread_broadcast` echo must never
+        be registered as its own parent, and its replies must not queue
+        twice. Optional: the daemon only calls this when the adapter
+        defines it. Raise SourceError on failure (auth as status 401, a
+        deleted parent as status 404 - the daemon drops it); the daemon
+        skips a failed thread and re-raises a 401 so it exits."""
+        ...
+
 
 # --------------------------------------------------------------------------
 # Config
 
 def _number(d: dict[str, Any], key: str, minimum: float = 0.0, allow_equal: bool = False) -> float:
     v = d.get(key)
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        raise ConfigError(f"config: {key} must be a number")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ConfigError(f"config: {key} must be a finite number")
     if v < minimum or (v == minimum and not allow_equal):
         raise ConfigError(f"config: {key} must be {'>=' if allow_equal else '>'} {minimum}")
     return float(v)
+
+
+def _int(d: dict[str, Any], key: str, minimum: int) -> int:
+    v = d.get(key)
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise ConfigError(f"config: {key} must be an integer")
+    if v < minimum:
+        raise ConfigError(f"config: {key} must be >= {minimum}")
+    return v
 
 
 def _plain_name(d: dict[str, Any], key: str) -> str:
@@ -223,6 +289,9 @@ def parse_config(raw: Any, base_dir: str = ".") -> Config:
     if root is None:
         root = os.environ.get("POLLER_STATE_ROOT") or "~/hooks/state"
     wait = _number(raw, "queue_lock_wait_secs") if "queue_lock_wait_secs" in raw else 30.0
+    sweep = _int(raw, "thread_sweep_per_poll", 0) if "thread_sweep_per_poll" in raw else 3
+    retention = _number(raw, "thread_retention_days", 0.0) if "thread_retention_days" in raw else 7.0
+    max_threads = _int(raw, "max_tracked_threads", 1) if "max_tracked_threads" in raw else 100
     return Config(
         name=name,
         state_dir_name=_plain_name(raw, "state_dir_name"),
@@ -238,6 +307,9 @@ def parse_config(raw: Any, base_dir: str = ".") -> Config:
         adapter_options=options,
         state_root=os.path.expanduser(root),
         queue_lock_wait_secs=wait,
+        thread_sweep_per_poll=sweep,
+        thread_retention_days=retention,
+        max_tracked_threads=max_threads,
         base_dir=base_dir,
     )
 
@@ -388,14 +460,318 @@ def is_auth_error(e: BaseException) -> bool:
     return getattr(e, "status", None) == 401
 
 
+def is_not_found_error(e: BaseException) -> bool:
+    # A deleted thread parent: the adapter maps its source's not-found
+    # signal to status 404 (Slack `thread_not_found`, the gateway's
+    # `thread_not_found` tool error). The daemon drops the parent instead
+    # of warning about it on every rotation until retention prunes it.
+    return getattr(e, "status", None) == 404
+
+
+# --------------------------------------------------------------------------
+# Thread-reply sweep
+
+# threads.json: {"channels": {channel_id: {parent_cursor:
+#   {"last_reply": cursor | None, "last_checked": ISO, "last_activity": ISO}}}}
+# last_reply None means registered but not yet baselined: the first sweep
+# fetch records the newest reply cursor and queues nothing.
+ThreadEntry = dict[str, Any]
+Threads = dict[str, dict[str, ThreadEntry]]
+THREADS_FILE = "threads.json"
+
+
+def _thread_capable(source: Source) -> bool:
+    return callable(getattr(source, "fetch_thread", None))
+
+
+def _iso_to_epoch(s: Any) -> float:
+    try:
+        dt = datetime.fromisoformat(str(s))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        # Convert, don't overwrite: .replace(tzinfo=...) on an aware value
+        # keeps the wall time and shifts the instant by the offset.
+        return dt.astimezone(timezone.utc).timestamp()
+    except (ValueError, TypeError):
+        return 0.0  # unparseable: treat as ancient, so pruning drops it
+
+
+def _now_us() -> str:
+    # Microsecond ISO timestamps: the sweep orders threads by last_checked,
+    # and second-resolution stamps tie when polls run inside one second
+    # (notably in tests), collapsing the round-robin to insertion order.
+    return datetime.now(timezone.utc).isoformat()
+
+
+def load_threads(path: str) -> tuple[Threads, bool]:
+    """Load `threads.json`. Returns (threads, needs_seed): needs_seed is
+    True when the file was missing or unreadable, so run() seeds once from
+    channel history (parents posted before the sweep existed). A file that
+    parses but has a wrong shape also seeds - it carries no usable state.
+    A file that loads partially (some channels malformed) does NOT seed:
+    the surviving state is still state, and the channel loop re-registers
+    live parents going forward."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}, True
+    except (json.JSONDecodeError, OSError):
+        # Corrupt state is logged, not silently re-baselined: starting empty
+        # forgets the tracked threads (their later replies are missed until
+        # the parent is seen in a channel fetch again), it never re-queues.
+        # The seed (run separately) re-registers the recent parents, so the
+        # loss is bounded to threads older than the seed's fetch window.
+        log("warn", "threads_state_unreadable",
+            detail="starting with empty thread state; tracked threads are forgotten")
+        return {}, True
+    if not isinstance(data, dict):
+        log("warn", "threads_state_unreadable",
+            detail="thread state has the wrong shape; starting empty")
+        return {}, True
+    chans = data.get("channels")
+    if not isinstance(chans, dict):
+        log("warn", "threads_state_unreadable",
+            detail="thread state has the wrong shape; starting empty")
+        return {}, True
+    out: Threads = {}
+    for ch_id, parents in chans.items():
+        if not isinstance(parents, dict):
+            continue
+        entries: dict[str, ThreadEntry] = {}
+        for parent, e in parents.items():
+            if isinstance(e, dict) and "last_reply" in e:
+                entries[str(parent)] = {
+                    "last_reply": e.get("last_reply"),
+                    "last_checked": str(e.get("last_checked", "")),
+                    "last_activity": str(e.get("last_activity", "")),
+                }
+        if entries:
+            out[str(ch_id)] = entries
+    return out, False
+
+
+def save_threads(config: Config, threads: Threads) -> None:
+    os.makedirs(config.state_dir, exist_ok=True)
+    atomic_write_json(os.path.join(config.state_dir, THREADS_FILE),
+                      {"channels": threads})
+
+
+def _save_threads_best_effort(config: Config, threads: Threads) -> None:
+    # The exit paths call this before giving up: thread state holds replies
+    # already appended to the queue, and losing it re-queues them. A failed
+    # save must not mask the exit, so it warns instead of raising.
+    try:
+        save_threads(config, threads)
+    except Exception as e:  # noqa: BLE001 - exit must proceed either way
+        log("warn", "thread_save_failed", error=str(e)[:500])
+
+
+def seed_threads(config: Config, source: Source, threads: Threads) -> int:
+    """One-time upgrade seed, run when `threads.json` was missing or
+    unreadable. Fetches each channel's recent history (`since=None`) and
+    registers those parents in baseline mode (`last_reply=None`): their
+    existing replies are history, not new work - the parent itself is
+    already past the channel cursor, so the worker would never see them
+    otherwise. Returns parents registered. Best-effort per channel: a
+    non-auth failure warns and moves on (the poll loop still runs); a 401
+    propagates so run() exits cleanly instead of polling on a dead
+    credential."""
+    seeded = 0
+    for ch in config.channels:
+        try:
+            items = source.fetch(ch, None)
+        except Exception as e:  # one bad channel must not block the seed
+            if is_auth_error(e):
+                raise
+            log("warn", "thread_seed_failed", channel=ch.name,
+                error=str(e)[:500], status=getattr(e, "status", None))
+            continue
+        if not isinstance(items, list):
+            log("warn", "thread_seed_failed", channel=ch.name,
+                error="unexpected non-list response")
+            continue
+        before = len(threads.get(ch.id, {}))
+        _register_parents(source, ch, items, threads, live=False)
+        seeded += len(threads.get(ch.id, {})) - before
+    log("info", "thread_seed", seeded=seeded)
+    return seeded
+
+
+def _register_parents(source: Source, channel: Channel, items: list[Item],
+                      threads: Threads, *, live: bool) -> None:
+    # Every fetched item becomes a tracked thread parent - a parent that has
+    # no replies yet can gain its first one at any time, and the daemon never
+    # sees it again once it passes the channel cursor, so "has replies now"
+    # cannot be the registration test. Registration is idempotent, so a poll
+    # that fails before the state is saved simply re-registers the same
+    # parents next poll.
+    #
+    # `live` is True when the items came from a live fetch (`since` set):
+    # the parent starts at its own cursor, so its first sweep queues every
+    # reply - duplicates beat misses, and the worker reads the thread first
+    # and skips work already handled. `live` is False for history (a
+    # baseline poll, `since` None) and for the upgrade seed: the parent
+    # baselines (`last_reply` None), so its first sweep records the newest
+    # reply cursor and queues nothing.
+    now = _now_us()
+    chan = threads.setdefault(channel.id, {})
+    for item in items:
+        parent = source.cursor_of(item)
+        if parent not in chan:
+            chan[parent] = {"last_reply": parent if live else None,
+                            "last_checked": "", "last_activity": now}
+
+
+def _prune_threads(config: Config, threads: Threads) -> None:
+    now = time.time()
+    retention_secs = config.thread_retention_days * 86400
+    known = {ch.id for ch in config.channels}
+    pruned_retention = 0
+    pruned_cap = 0
+    dropped_channels = 0
+    for ch_id in list(threads):
+        if ch_id not in known:
+            # Channel left the config: its threads are dead, not merely
+            # quiet — drop them now instead of waiting out retention.
+            dropped_channels += 1
+            del threads[ch_id]
+            continue
+        parents = threads[ch_id]
+        for parent in list(parents):
+            if now - _iso_to_epoch(parents[parent].get("last_activity")) > retention_secs:
+                pruned_retention += 1
+                del parents[parent]
+        if not parents:
+            del threads[ch_id]
+    total = sum(len(p) for p in threads.values())
+    if total > config.max_tracked_threads:
+        flat = sorted(
+            ((e.get("last_activity", ""), ch_id, parent)
+             for ch_id, ps in threads.items() for parent, e in ps.items()),
+            key=lambda t: t[0])
+        for _, ch_id, parent in flat[:total - config.max_tracked_threads]:
+            pruned_cap += 1
+            del threads[ch_id][parent]
+            if not threads[ch_id]:
+                del threads[ch_id]
+    if pruned_retention or pruned_cap or dropped_channels:
+        # A prune is silent data loss if nobody notices: a quiet thread
+        # that gains a reply after this is never queued. Say so, with
+        # counts, so a too-short retention (or a wrongly removed channel)
+        # is visible in the logs instead of discovered from a missed reply.
+        log("warn", "threads_pruned", retention=pruned_retention, cap=pruned_cap,
+            removed_channels=dropped_channels,
+            remaining=sum(len(p) for p in threads.values()))
+
+
+def _sweep_threads(config: Config, source: Source, threads: Threads) -> int:
+    """One sweep round: fetch up to thread_sweep_per_poll tracked threads and
+    queue their new replies. Returns replies queued. A failed thread fetch is
+    skipped (warn) and does not fail the poll; a 401 re-raises so the daemon
+    exits; a 404 drops the parent (it was deleted - warning about it on
+    every rotation until retention prunes it helps nobody). Delivery is
+    at-least-once: a parent from a live fetch starts at its own cursor, so
+    its first sweep queues every reply; only history or seeded parents
+    baseline. A parent's last_reply advances only after its batch append
+    succeeds, so a mid-sweep failure re-queues instead of losing replies."""
+    budget = config.thread_sweep_per_poll
+    if budget <= 0:
+        return 0
+    channels = {ch.id: ch for ch in config.channels}
+    # Only configured channels are candidates: entries for a channel that
+    # left the config never succeed, so slicing before this filter would
+    # let them wedge the budget forever (they sort first and never move).
+    candidates = sorted(
+        ((e.get("last_checked", ""), ch_id, parent)
+         for ch_id, ps in threads.items() if ch_id in channels
+         for parent, e in ps.items()),
+        key=lambda t: t[0])
+    queued = 0
+    now = _now_us()
+    for _, ch_id, parent in candidates[:budget]:
+        ch = channels[ch_id]
+        entry = threads[ch_id][parent]
+        # `since` is the last reply already queued, or the parent cursor
+        # for a parent not yet baselined: the adapter returns every reply
+        # newer than it (paging internally), so a thread past one page
+        # still delivers its newest reply.
+        since = entry["last_reply"] if entry["last_reply"] is not None else parent
+        try:
+            replies = source.fetch_thread(ch, parent, since)
+        except Exception as e:  # one bad thread must not stall the poll
+            if is_auth_error(e):
+                raise
+            if is_not_found_error(e):
+                # The parent was deleted: drop it now instead of warning
+                # about it on every rotation until retention prunes it.
+                del threads[ch_id][parent]
+                if not threads[ch_id]:
+                    del threads[ch_id]
+                log("info", "thread_parent_gone", channel=ch.name, parent=parent)
+                continue
+            # Stamp the check so a permanently failing thread rotates to
+            # the back instead of wedging the budget forever.
+            entry["last_checked"] = now
+            log("warn", "thread_failed", channel=ch.name, parent=parent,
+                error=str(e)[:500], status=getattr(e, "status", None))
+            continue
+        if not isinstance(replies, list):
+            entry["last_checked"] = now
+            log("warn", "thread_failed", channel=ch.name, parent=parent,
+                error="unexpected non-list response")
+            continue
+        entry["last_checked"] = now
+        try:
+            if entry.get("last_reply") is None:
+                # First fetch baselines - history or seeded parents only:
+                # live parents start at their own cursor, so they never
+                # reach this branch. Record the newest reply cursor, queue
+                # nothing. The parent itself is excluded first: an adapter
+                # that returns it (Slack's conversations.replies does)
+                # would otherwise baseline to the parent's cursor and
+                # re-queue the thread's history as new work.
+                non_parent = [r for r in replies if source.cursor_of(r) != parent]
+                entry["last_reply"] = (source.cursor_of(non_parent[0])
+                                       if non_parent else parent)
+                # Baseline counts as activity, so the thread is not
+                # pruned/evicted in the same poll it was first observed.
+                entry["last_activity"] = now
+                log("info", "thread_baseline", channel=ch.name, parent=parent,
+                    seen=len(replies))
+                continue
+            new = [r for r in replies
+                   if source.cursor_of(r) != parent and source.is_new(r, entry["last_reply"])]
+            new.reverse()  # newest-first from the source; queue oldest first
+            if new:
+                append_queue(config, [json.dumps(source.to_queue_item(ch, r)) for r in new])
+                queued += len(new)
+                entry["last_reply"] = source.cursor_of(new[-1])
+                entry["last_activity"] = now
+                log("info", "thread_queued", channel=ch.name, parent=parent, count=len(new))
+        except Exception as e:  # a poison reply or stuck queue must not kill the poll
+            if is_auth_error(e):
+                raise
+            log("warn", "thread_failed", channel=ch.name, parent=parent,
+                error=str(e)[:500], status=getattr(e, "status", None))
+            continue
+    _prune_threads(config, threads)
+    return queued
+
+
 # --------------------------------------------------------------------------
 # Polling loop
 
-def poll_once(config: Config, source: Source, cursors: dict[str, str]) -> int:
-    """One pass over all channels. Mutates `cursors`; returns items queued.
-    Any adapter exception aborts the pass (the caller counts it as a
-    failure); cursors already advanced for earlier channels stay advanced."""
+def poll_once(config: Config, source: Source, cursors: dict[str, str],
+              threads: Threads | None = None) -> int:
+    """One pass over all channels. Mutates `cursors` (and `threads` when the
+    sweep runs); returns items queued. Any adapter exception aborts the pass
+    (the caller counts it as a failure); cursors already advanced for earlier
+    channels stay advanced. `threads` None means no sweep (a direct caller
+    that passes no thread state gets exactly the old behavior)."""
     queued = 0
+    sweep_on = (threads is not None and config.thread_sweep_per_poll > 0
+                and _thread_capable(source))
     for ch in config.channels:
         since = cursors.get(ch.id)
         items = source.fetch(ch, since)
@@ -406,6 +782,9 @@ def poll_once(config: Config, source: Source, cursors: dict[str, str]) -> int:
                 log("info", "baseline_empty", channel=ch.name)
             continue
         newest = source.cursor_of(items[0])
+        if sweep_on:
+            assert threads is not None
+            _register_parents(source, ch, items, threads, live=(since is not None))
         if since is None:
             cursors[ch.id] = newest
             log("info", "baseline", channel=ch.name, cursor=newest, seen=len(items), queued=0)
@@ -419,6 +798,9 @@ def poll_once(config: Config, source: Source, cursors: dict[str, str]) -> int:
         # Advance only after the batch append succeeded; also moves past
         # trailing filtered items so they are not re-fetched every poll.
         cursors[ch.id] = newest
+    if sweep_on:
+        assert threads is not None
+        queued += _sweep_threads(config, source, threads)
     return queued
 
 
@@ -443,6 +825,26 @@ def run(
             channels=[c.name for c in config.channels])
         cursors = load_last_seen(os.path.join(config.state_dir, "last-seen.json"),
                                  config.channels[0].id)
+        sweep_on = config.thread_sweep_per_poll > 0 and _thread_capable(source)
+        threads: Threads = {}
+        needs_seed = False
+        if sweep_on:
+            threads, needs_seed = load_threads(os.path.join(config.state_dir, THREADS_FILE))
+        if sweep_on and needs_seed:
+            # Upgrade seed: threads.json was missing or unreadable, so
+            # parents posted before the sweep existed are invisible to the
+            # channel cursor. A failed seed must not create the file (the
+            # next start re-seeds), so save only if a parent registered.
+            try:
+                if seed_threads(config, source, threads) > 0:
+                    save_threads(config, threads)
+            except Exception as e:  # noqa: BLE001 - seed auth exits, anything else warns
+                if is_auth_error(e):
+                    write_error(config, "auth", e)
+                    log("error", "auth_error", detail="exiting - check the credential")
+                    raise SystemExit(1) from None
+                log("warn", "thread_seed_failed", error=str(e)[:500],
+                    status=getattr(e, "status", None))
         failures = 0
         polls = 0
         while True:
@@ -452,9 +854,11 @@ def run(
             start = clock()
             backoff: float | None = None
             try:
-                queued = poll_once(config, source, cursors)
+                queued = poll_once(config, source, cursors, threads if sweep_on else None)
                 # Heartbeat on every successful poll, even a quiet one.
                 save_last_seen(config, cursors)
+                if sweep_on:
+                    save_threads(config, threads)
                 failures = 0
                 elapsed = clock() - start
                 log("info", "poll_ok", queued=queued, duration_ms=round(elapsed * 1000))
@@ -465,6 +869,13 @@ def run(
                 backoff = config.backoff_steps_secs[min(failures - 1, len(config.backoff_steps_secs) - 1)]
                 log("warn", "poll_failed", attempt=failures, max_failures=config.max_failures,
                     backoff_secs=backoff, error=str(e)[:500], status=getattr(e, "status", None))
+                if sweep_on and (is_auth_error(e) or failures >= config.max_failures):
+                    # Exiting with replies already appended but thread state
+                    # still in memory: persist it first, or the restart
+                    # re-queues them (at-least-once delivery means a
+                    # duplicate, not a loss - but a clean exit need not pay
+                    # it). A failed save warns and the exit proceeds.
+                    _save_threads_best_effort(config, threads)
                 if is_auth_error(e):
                     # Permanent: retrying never helps. Mark and exit non-zero
                     # so the liveness check notices.

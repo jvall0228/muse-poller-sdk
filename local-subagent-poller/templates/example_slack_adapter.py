@@ -1,0 +1,160 @@
+"""Example source adapter: Slack, via the Slack Web API.
+
+Config (`adapter_options`):
+  token_env  - name of the environment variable holding the bot token
+  self_id    - the bot's own user id (its lines are never queued)
+
+Expected API: conversations.history / conversations.replies. History is
+newest first; thread replies come back oldest first and are reversed here,
+so the daemon always sees newest first.
+
+Select it with `"adapter": "example_slack_adapter"` in the poller config.
+
+Thread handling (the sweep contract - see `Source.fetch_thread`):
+- `fetch` drops `thread_broadcast` echoes from history. A broadcast reply
+  is a thread reply that Slack echoes to the channel; if history returned
+  it, the daemon would queue it as a top-level item AND register it as its
+  own parent, and its replies would queue twice. The sweep delivers it
+  once, as a reply of its real parent - so `is_new` accepts
+  `thread_broadcast` (it is a genuine reply) and rejects every other
+  subtype. The two rules are a pair: drop the echo in `fetch`, accept it
+  in `is_new`. If `fetch` stopped dropping echoes, a broadcast would queue
+  twice (history + sweep).
+- `fetch_thread(channel, parent, since)` returns every reply newer than
+  `since`, newest first, parent excluded. It pages with `oldest=since`
+  until the thread is exhausted: one page stops delivering once a thread
+  passes a page, and the daemon advances `last_reply` past everything
+  returned, so a partial page would lose replies. Only messages whose
+  `thread_ts` is the parent are kept - a resolver returning the wrong
+  thread must not leak its replies in here.
+- Errors are typed, never matched on message text by the daemon: Slack
+  auth failures (`invalid_auth`, `token_revoked`, `account_inactive`)
+  raise `SourceError(status=401)` so the daemon exits; a deleted parent
+  (`thread_not_found`) or channel (`channel_not_found`) raises
+  `SourceError(status=404)` so the daemon drops the parent.
+"""
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+from daemon import Channel, Config, SourceError
+
+_API = "https://slack.com/api"
+_PAGE = 200  # conversations.replies max per page
+
+
+class SlackSource:
+    def __init__(self, config: Config):
+        opts = config.adapter_options
+        self.token = os.environ.get(str(opts.get("token_env", "")), "")
+        self.self_id = opts.get("self_id")
+        self.timeout = config.call_timeout_secs
+
+    def _api(self, method: str, params: dict[str, str]) -> dict[str, Any]:
+        url = f"{_API}/{method}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                body = json.load(resp)
+        except urllib.error.HTTPError as e:
+            # Attach the HTTP status: the daemon decides auth on it, never on text.
+            raise SourceError(f"slack HTTP {e.code}", status=e.code) from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise SourceError(f"slack request failed: {e}") from e
+        if not isinstance(body, dict):
+            raise SourceError("slack: unexpected non-object response")
+        if not body.get("ok", False):
+            # Slack reports API errors as HTTP 200 with ok:false; translate
+            # the error field to a typed status here, at the boundary, so the
+            # daemon still decides on status alone.
+            err = str(body.get("error", "unknown_error"))
+            status = None
+            if err in ("invalid_auth", "token_revoked", "account_inactive"):
+                status = 401
+            elif err in ("thread_not_found", "channel_not_found"):
+                status = 404
+            elif err == "ratelimited":
+                status = 429
+            raise SourceError(f"slack {method}: {err}", status=status)
+        return body
+
+    def fetch(self, channel: Channel, since: str | None) -> list[dict[str, Any]]:
+        params = {"channel": channel.id, "limit": "25"}
+        if since:
+            params["oldest"] = since
+        body = self._api("conversations.history", params)
+        messages = body.get("messages", [])
+        if not isinstance(messages, list):
+            raise SourceError("slack: messages is not a list")
+        # Thread_broadcast echoes are thread replies, not top-level items:
+        # dropping them here keeps them out of the queue and out of the
+        # parent registry. The sweep delivers them as replies.
+        return [m for m in messages if m.get("subtype") != "thread_broadcast"]
+
+    def is_new(self, item: dict[str, Any], since: str | None) -> bool:
+        # The thread sweep relies on this filtering by `since`: fetch_thread
+        # returns every reply newer than `since`, so a reply already queued
+        # must not count as new. (The channel loop is unaffected — fetch
+        # already filters by `since` there.)
+        # Cursor comparison is lexicographic: correct for fixed-width
+        # cursors like Slack ts; adapt it to your source's cursor ordering
+        # (variable-length numeric ids do not order lexicographically).
+        if since is not None and str(item.get("ts", "0")) <= since:
+            return False
+        # A thread_broadcast IS a genuine reply (the sweep must deliver it);
+        # any other subtype is a system message, never new work.
+        sub = item.get("subtype")
+        if sub is not None and sub != "thread_broadcast":
+            return False
+        return item.get("user") != self.self_id
+
+    def cursor_of(self, item: dict[str, Any]) -> str:
+        return str(item.get("ts", "0"))
+
+    def to_queue_item(self, channel: Channel, item: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ts": item.get("ts"),
+            "thread_ts": item.get("thread_ts"),
+            "user": item.get("user"),
+            "text": item.get("text", ""),
+            "reply_count": item.get("reply_count", 0),
+            "channel": channel.id,
+        }
+
+    def fetch_thread(self, channel: Channel, parent_cursor: str,
+                     since: str) -> list[dict[str, Any]]:
+        # Slack returns thread replies oldest first; page with oldest=since
+        # until exhausted, then reverse. The daemon advances last_reply past
+        # everything returned, so returning one page would lose replies on a
+        # thread past a page. The cursor guard stops a buggy next_cursor
+        # from looping forever; the call timeout bounds the whole fetch.
+        out: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            params = {"channel": channel.id, "ts": parent_cursor,
+                      "oldest": since, "limit": str(_PAGE)}
+            if cursor:
+                params["cursor"] = cursor
+            body = self._api("conversations.replies", params)
+            messages = body.get("messages", [])
+            if not isinstance(messages, list):
+                raise SourceError("slack: messages is not a list")
+            out.extend(messages)
+            nxt = (body.get("response_metadata") or {}).get("next_cursor")
+            if not nxt or nxt == cursor:
+                break
+            cursor = nxt
+        # Drop the parent itself (replies includes it) and keep only true
+        # thread replies; then newest first, as the daemon requires.
+        replies = [m for m in out
+                   if str(m.get("ts", "")) != parent_cursor
+                   and m.get("thread_ts") == parent_cursor]
+        replies.reverse()
+        return replies
+
+
+def make_source(config: Config) -> SlackSource:
+    return SlackSource(config)
