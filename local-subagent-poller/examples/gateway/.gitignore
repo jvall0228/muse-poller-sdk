@@ -1,0 +1,4 @@
+# The operator's real gateway settings (endpoint, auth, target ids).
+# Copy gateway-settings.example.json to this name and fill it in locally;
+# it must never be committed.
+gateway-settings.json
