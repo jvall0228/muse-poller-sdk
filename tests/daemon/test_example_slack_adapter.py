@@ -137,3 +137,32 @@ def test_fetch_http_error_carries_status(monkeypatch):
     with pytest.raises(SourceError) as ei:
         SlackSource(make_config()).fetch(CH, None)
     assert ei.value.status == 429
+
+
+def test_fetch_http_401_carries_www_authenticate_and_body(monkeypatch):
+    # Spec point 2: the daemon logs the challenge + body on a 401, so the
+    # adapter must carry them on the error.
+    def handler(url):
+        raise urllib.error.HTTPError(
+            url, 401, "Unauthorized",
+            {"WWW-Authenticate": 'Bearer realm="slack", error="invalid_token"'},
+            io.BytesIO(b'{"error": "invalid_auth"}'))
+    stub_urlopen(monkeypatch, handler)
+    with pytest.raises(SourceError) as ei:
+        SlackSource(make_config()).fetch(CH, None)
+    assert ei.value.status == 401
+    assert ei.value.www_authenticate == 'Bearer realm="slack", error="invalid_token"'
+    assert ei.value.body == '{"error": "invalid_auth"}'
+
+
+def test_fetch_invalid_auth_body_attached(monkeypatch):
+    # ok:false 401s have no HTTP headers to carry; the raw JSON body is
+    # the diagnostic.
+    def handler(url):
+        return {"ok": False, "error": "invalid_auth"}
+    stub_urlopen(monkeypatch, handler)
+    with pytest.raises(SourceError) as ei:
+        SlackSource(make_config()).fetch(CH, None)
+    assert ei.value.status == 401
+    assert ei.value.body == '{"ok": false, "error": "invalid_auth"}'
+    assert ei.value.www_authenticate is None

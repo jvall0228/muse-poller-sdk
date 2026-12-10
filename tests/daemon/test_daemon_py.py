@@ -105,16 +105,176 @@ def test_backoff_caps_and_resets(tmp_path):
     assert sleeps == [10, 20, 20, 20, 5]  # capped, then poll interval after recovery
 
 
-def test_401_is_auth_error_exits_immediately(tmp_path, capsys):
-    cfg = make_config(tmp_path, max_failures=5)
+def test_401_retries_then_exits_after_three(tmp_path, capsys):
+    # Spec (Dec 8): a 401 is transient until proven otherwise — retry with
+    # a fresh auth attempt, exit only after 3 consecutive 401s. Sweep off so
+    # the 401s hit the poll loop, not the upgrade seed.
+    cfg = make_config(tmp_path, max_failures=5, thread_sweep_per_poll=0)
     src = FakeSource()
     src.fail("c1", 401, "token 401 expired")
+    sleeps = []
     with pytest.raises(SystemExit) as ei:
-        run(cfg, src, sleep=lambda s: None)
+        run(cfg, src, sleep=sleeps.append)
     assert ei.value.code == 1
     assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
-    assert len(src.calls) == 1
-    assert "auth_error" in capsys.readouterr().err
+    assert len(src.calls) == 3  # initial + 2 retries, then exit
+    assert sleeps == [60, 60]  # max(poll 60, step 15), max(poll 60, step 60)
+    assert not os.path.exists(os.path.join(cfg.state_dir, "last-seen.json"))
+    events = [json.loads(x) for x in capsys.readouterr().err.splitlines()]
+    failed = [e for e in events if e["event"] == "poll_failed"]
+    assert [e["attempt"] for e in failed] == [1, 2, 3]
+    assert [e["backoff_secs"] for e in failed] == [15, 60, 180]
+    assert all(e["failure_kind"] == "auth" and e["phase"] == "poll" for e in failed)
+    assert all(e["status"] == 401 for e in failed)
+    assert events[-1]["event"] == "auth_error"
+
+
+def test_401_then_recovery_no_exit(tmp_path, capsys):
+    # A single 401 followed by a good poll: no exit, no error marker, and
+    # the 15s first backoff is what the daemon slept (poll_secs 5, so the
+    # poll floor does not hide the step). Sweep off so the 401 hits the
+    # poll loop, not the upgrade seed.
+    cfg = make_config(tmp_path, max_failures=5, poll_secs=5, call_timeout_secs=5,
+                      backoff_steps_secs=[10, 20], thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        src.recover("c1")  # the retry's fresh auth attempt succeeds
+
+    run(cfg, src, max_polls=2, sleep=sleep)
+    assert sleeps == [15]
+    assert len(src.calls) == 2
+    assert not os.path.exists(os.path.join(cfg.state_dir, "error.json"))
+    assert "polled_at" in read_json(os.path.join(cfg.state_dir, "last-seen.json"))
+    events = [json.loads(x) for x in capsys.readouterr().err.splitlines()]
+    failed = [e for e in events if e["event"] == "poll_failed"]
+    assert len(failed) == 1
+    assert failed[0]["attempt"] == 1 and failed[0]["backoff_secs"] == 15
+    assert failed[0]["failure_kind"] == "auth" and failed[0]["phase"] == "poll"
+    assert failed[0]["uptime_secs"] is not None
+    assert failed[0]["secs_since_last_good_poll"] is None  # no good poll yet
+    assert any(e["event"] == "poll_ok" for e in events)
+
+
+def test_401_good_poll_resets_count(tmp_path):
+    # "Any good poll resets the count": 401, good poll, 401, good poll —
+    # the daemon never reaches 3 consecutive 401s and never exits. Sweep
+    # off so the 401s hit the poll loop, not the upgrade seed.
+    cfg = make_config(tmp_path, max_failures=10, poll_secs=5, call_timeout_secs=5,
+                      backoff_steps_secs=[10, 20], thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail("c1", 401, "token expired")
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        if len(sleeps) == 1:
+            src.recover("c1")  # retry succeeds
+        elif len(sleeps) == 2:
+            src.fail("c1", 401, "token expired again")  # fail again after the good poll
+        elif len(sleeps) == 3:
+            src.recover("c1")
+
+    run(cfg, src, max_polls=4, sleep=sleep)
+    assert sleeps == [15, 5, 15]  # auth backoff, poll interval, auth backoff
+    assert len(src.calls) == 4
+    assert not os.path.exists(os.path.join(cfg.state_dir, "error.json"))
+
+
+def test_401_interleaved_with_other_errors(tmp_path, capsys):
+    # 401, 500, 401, 500, 401: no good poll between the 401s, so the auth
+    # count reaches 3 and the daemon exits on auth — not on the general
+    # give-up (only 2 non-auth failures, max_failures is 5). Sweep off so
+    # the upgrade seed cannot consume sequence entries first.
+    cfg = make_config(tmp_path, max_failures=5, thread_sweep_per_poll=0)
+    src = FakeSource()
+    src.fail_seq("c1", [(401, "token expired"), (500, "boom"), (401, "token expired"),
+                        (500, "boom"), (401, "token expired")])
+    sleeps = []
+    with pytest.raises(SystemExit) as ei:
+        run(cfg, src, sleep=sleeps.append)
+    assert ei.value.code == 1
+    assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
+    assert len(src.calls) == 5
+    assert sleeps == [60, 60, 60, 120]  # auth 15->60, general 60, auth 60->60, general 120
+    events = [json.loads(x) for x in capsys.readouterr().err.splitlines()]
+    failed = [e for e in events if e["event"] == "poll_failed"]
+    assert [e.get("failure_kind") for e in failed] == ["auth", None, "auth", None, "auth"]
+    assert events[-1]["event"] == "auth_error"
+
+
+def test_401_log_fields_and_redaction(tmp_path, capsys):
+    # Spec point 2: each 401 logs status, WWW-Authenticate, body (no token
+    # values), uptime, and seconds since the last good poll. One process:
+    # poll 1 baselines (the last good poll), poll 2 401s, poll 3 recovers.
+    cfg = make_config(tmp_path, max_failures=5, poll_secs=5, call_timeout_secs=5,
+                      backoff_steps_secs=[10, 20])
+    src = FakeSource()
+    src.push("c1", "seed")
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        if len(sleeps) == 1:
+            src.fail("c1", 401, "token expired",
+                     www_authenticate='Bearer realm="api", error="invalid_token"',
+                     body='{"error": "invalid_auth", "token": "sk-live-0123456789abcdef"}')
+        elif len(sleeps) == 2:
+            src.recover("c1")
+
+    run(cfg, src, max_polls=3, sleep=sleep)
+    assert sleeps == [5, 15]  # poll interval, then the first auth backoff
+    err = capsys.readouterr().err
+    assert "sk-live-0123456789abcdef" not in err  # the token never reaches the log
+    events = [json.loads(x) for x in err.splitlines()]
+    failed = [e for e in events if e["event"] == "poll_failed"]
+    assert len(failed) == 1
+    f = failed[0]
+    assert f["status"] == 401
+    assert f["www_authenticate"] == 'Bearer realm="api", error="invalid_token"'
+    assert f["body"] == '{"error": "invalid_auth", "token": "<redacted>"}'
+    assert f["uptime_secs"] is not None and f["uptime_secs"] >= 0
+    assert f["secs_since_last_good_poll"] is not None and f["secs_since_last_good_poll"] >= 0
+    assert f["failure_kind"] == "auth" and f["phase"] == "poll"
+
+
+def test_redact_auth_value():
+    from daemon import _redact_auth_value
+    assert _redact_auth_value(None) is None
+    # A long Bearer token is masked; a Bearer challenge stays readable.
+    assert _redact_auth_value("Bearer xoxb-123456789012-1234567890123-AbCdEfGh") == \
+        "Bearer <redacted>"
+    assert _redact_auth_value('Bearer realm="api", error="invalid_token"') == \
+        'Bearer realm="api", error="invalid_token"'
+    # Credential keys redact their value, quoted (JSON) or bare; the error
+    # name `invalid_token` is a value, not a key, and stays.
+    assert _redact_auth_value('{"token": "sk-live-0123456789abcdef"}') == \
+        '{"token": "<redacted>"}'
+    assert _redact_auth_value("api-key: hunter2hunter2") == "api-key: <redacted>"
+    assert _redact_auth_value("slack: invalid_auth") == "slack: invalid_auth"
+    assert _redact_auth_value("token 401 expired") == "token 401 expired"
+    assert len(_redact_auth_value("x" * 600)) == 500  # truncated
+
+
+def test_auth_config_validation_and_defaults(tmp_path):
+    cfg = make_config(tmp_path)
+    assert cfg.auth_retry_backoff_secs == [15.0, 60.0, 180.0]
+    assert cfg.max_consecutive_auth_failures == 3
+    cfg2 = make_config(tmp_path, auth_retry_backoff_secs=[5, 10],
+                       max_consecutive_auth_failures=2)
+    assert cfg2.auth_retry_backoff_secs == [5.0, 10.0]
+    assert cfg2.max_consecutive_auth_failures == 2
+    for patch in [{"auth_retry_backoff_secs": []}, {"auth_retry_backoff_secs": [0]},
+                  {"auth_retry_backoff_secs": ["15"]},
+                  {"auth_retry_backoff_secs": [float("nan")]},
+                  {"auth_retry_backoff_secs": [float("inf")]},
+                  {"max_consecutive_auth_failures": 0},
+                  {"max_consecutive_auth_failures": 1.5}]:
+        with pytest.raises(ConfigError):
+            make_config(tmp_path, **patch)
 
 
 def test_message_text_401_is_not_auth(tmp_path):
@@ -214,7 +374,8 @@ def test_append_lock_timeout_counts_as_failure(tmp_path):
 
 def test_slow_poll_logged(tmp_path, capsys):
     cfg = make_config(tmp_path)
-    ticks = iter([0.0, 12.0, 12.0, 12.0])
+    # Ticks: started_at, cycle start, last_good_poll, elapsed.
+    ticks = iter([0.0, 0.0, 12.0, 12.0])
     run(cfg, FakeSource(), max_polls=1, sleep=lambda s: None, clock=lambda: next(ticks))
     events = [json.loads(x) for x in capsys.readouterr().err.splitlines()]
     assert any(e["event"] == "poll_slow" and e["level"] == "warn" for e in events)
@@ -395,7 +556,9 @@ def test_thread_fetch_failure_skipped_poll_succeeds(tmp_path):
     assert [x["text"] for x in queue_lines(cfg)] == ["task", "reply"]
 
 
-def test_thread_fetch_401_exits(tmp_path):
+def test_thread_fetch_401_retries_then_exits(tmp_path):
+    # A 401 from the sweep retries like a channel 401: 3 thread fetches,
+    # then the exit.
     cfg = make_config(tmp_path)
     src = FakeSource()
     src.push("c1", "seed")
@@ -404,10 +567,14 @@ def test_thread_fetch_401_exits(tmp_path):
     run(cfg, src, max_polls=1, sleep=lambda s: None)
     src.push_reply(parent["id"], "reply")
     src.fail_thread(parent["id"], 401, "token expired")
+    before = len(src.thread_calls)
     with pytest.raises(SystemExit) as ei:
-        run(cfg, src, max_polls=1, sleep=lambda s: None)
+        run(cfg, src, sleep=lambda s: None)
     assert ei.value.code == 1
     assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
+    # The failing parent is fetched once per retry cycle (3 times); the
+    # healthy parent is also swept once on the first cycle before the 401.
+    assert len([c for c in src.thread_calls[before:] if c[0] == parent["id"]]) == 3
 
 
 @pytest.mark.parametrize("patch", [
@@ -689,7 +856,9 @@ def test_thread_pruning_warns_with_counts(tmp_path, capsys):
 
 def test_thread_401_exit_saves_threads_no_duplicate(tmp_path):
     # Duet #6: threads.json is saved before the 401 exit, so a reply
-    # appended in that poll is not re-queued after the restart.
+    # appended in that poll is not re-queued after the restart. Now the
+    # exit comes after 3 consecutive 401s, not the first one: the reply
+    # queues on the first (retrying) poll and stays queued once.
     cfg = make_config(tmp_path, thread_sweep_per_poll=3)
     src = FakeSource()
     src.push("c1", "seed")
@@ -706,7 +875,7 @@ def test_thread_401_exit_saves_threads_no_duplicate(tmp_path):
     with open(p, "w") as f:
         json.dump(state, f)
     with pytest.raises(SystemExit) as ei:
-        run(cfg, src, max_polls=1, sleep=lambda s: None)
+        run(cfg, src, sleep=lambda s: None)
     assert ei.value.code == 1
     assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
     assert [x["text"] for x in queue_lines(cfg)] == ["task A", "task B", "reply A"]
@@ -807,16 +976,43 @@ def test_thread_seed_failure_does_not_create_state(tmp_path, capsys):
     assert os.path.exists(os.path.join(cfg.state_dir, "threads.json"))
 
 
-def test_thread_seed_401_exits(tmp_path, capsys):
-    # Duet #2, auth: a 401 during the seed exits cleanly like a poll 401 —
-    # and before any poll runs, so no poll_failed is logged.
+def test_thread_seed_401_retries_then_exits(tmp_path, capsys):
+    # Duet #2, auth: a 401 during the seed retries under the same budget as
+    # a poll 401 — and still before any poll runs, so no poll_ok is logged.
     cfg = make_config(tmp_path)
     src = FakeSource()
     src.push("c1", "seed")
     src.fail("c1", 401, "token expired")
+    sleeps = []
     with pytest.raises(SystemExit) as ei:
-        run(cfg, src, max_polls=1, sleep=lambda s: None)
+        run(cfg, src, sleep=sleeps.append)
     assert ei.value.code == 1
     assert read_json(os.path.join(cfg.state_dir, "error.json"))["kind"] == "auth"
+    assert len(src.calls) == 3  # 3 seed attempts
+    assert sleeps == [60, 60]
     events = [json.loads(line) for line in capsys.readouterr().err.splitlines() if line.strip()]
-    assert not any(e.get("event") == "poll_failed" for e in events)
+    failed = [e for e in events if e["event"] == "poll_failed"]
+    assert [e["attempt"] for e in failed] == [1, 2, 3]
+    assert all(e["phase"] == "seed" for e in failed)
+    assert not any(e["event"] == "poll_ok" for e in events)
+
+
+def test_thread_seed_401_retries_then_succeeds(tmp_path):
+    # A gateway flap at startup: the seed 401s once, the retry's fresh auth
+    # attempt succeeds, the daemon starts normally.
+    cfg = make_config(tmp_path)
+    src = FakeSource()
+    src.push("c1", "seed")
+    src.fail("c1", 401, "token expired")
+    sleeps = []
+
+    def sleep(s):
+        sleeps.append(s)
+        src.recover("c1")
+
+    run(cfg, src, max_polls=1, sleep=sleep)
+    assert sleeps == [60]
+    # Failed seed + retry seed + the baseline poll's fetch.
+    assert len(src.calls) == 3
+    assert os.path.exists(os.path.join(cfg.state_dir, "threads.json"))
+    assert not os.path.exists(os.path.join(cfg.state_dir, "error.json"))

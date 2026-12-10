@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.6.0 — 2026-12-08
+
+A transient gateway 401 no longer kills the daemon on the first hit (ADR-23). The fleet-queue daemon exited on the first 401 by design while every other error type got backoff retries; in ~16 hours it took five 401s (Dec 7 22:09, Dec 8 02:00, 13:44, 14:12, 14:24 UTC) with the gaps collapsing (28 min, then 12 min), and after every one the credential verified live immediately — gateway-side flapping, not expiry. Restarts bought ~10 minutes of polling. The daemon re-authenticates fresh on every poll, so a retry is a meaningful fresh-auth attempt.
+
+### Added
+
+- **401 retry (ADR-23).** A 401 is treated as transient: the daemon retries with a fresh auth attempt on the backoff ladder `auth_retry_backoff_secs` (default `[15, 60, 180]` seconds, slept as `max(poll_secs, step)`), and exits only after `max_consecutive_auth_failures` (default 3) consecutive 401s with no good poll between — a good poll resets the count, and a 401 interleaved with other errors still counts toward the auth budget (only a good poll resets it; non-401 failures keep their own separate `max_failures` budget). The seed retries under the same budget, and thread state is saved before the 3rd-401 exit, as before the 1st-401 exit. Each 401 logs `poll_failed` (warn, with numeric `backoff_secs` so the watchdog still reads a retrying daemon as backing off, not hung) with `status` 401, `www_authenticate` and `body` (redacted, truncated to 500 chars — the daemon redacts token-like values; a `Bearer` challenge stays readable), daemon uptime, seconds since the last good poll, the attempt number, and `phase` (`poll` or `seed`); a persistent 401 still exits 1 with `error.json` kind `auth`, so a truly dead token surfaces. `SourceError` gains optional `www_authenticate` / `body` fields; the example Slack adapters populate them (HTTP 401: header + body; `ok:false` 401: the raw JSON body). Both daemons are mirrored, as in 1.5.0.
+- **Tests.** 7 new Python test functions and 6 new TS tests: single 401 then recovery (no exit), 3 in a row (exit, state saved), a good poll resets the count, 401 interleaved with other errors (exits on auth, not on the general give-up), log fields + redaction, auth config validation and defaults, seed 401 retries then succeeds; the thread-fetch and thread-seed 401 tests now expect the 3-attempt exit, and the example Slack adapters gain 2 stubbed-transport tests per language (HTTP 401 carries header + body; `ok:false` 401 carries the JSON body). Full suite: 77 Python tests, 63 TS tests, `tsc --noEmit` clean.
+- **Config.** Two new keys (`auth_retry_backoff_secs`, `max_consecutive_auth_failures`) in both daemon templates, both example configs, and the skill's config table; the example Slack adapters' auth-error doc lines now describe retry-then-exit.
+
+### Open questions (for Duet)
+
+- The ladder has three rungs but the exit comes on the 3rd 401, so at defaults the daemon sleeps 15s, 60s, then exits — the 180s rung applies only if the max is raised to 4. Was the 180s meant to be slept before the exit, or three retries (exit on the 4th)?
+- Merge order vs #13 (thread-reply sweep, 1.5.0): this branch is stacked on it, so #13 first, then this. If the fleet urgency wants this on main first, it rebases onto main — but then the threads-save-before-401-exit interaction must be re-verified at #13's rebase time.
+- Liveness: auth retries stretch the worst-case heartbeat gap to ~poll + 60 + 60 at fleet defaults, right at the 180s "Fresh" threshold — consider bumping `stale_secs` at redeploy.
+- Follow-up, not in this release: Duet's earlier `poll_slow` threshold suggestion (raise to 20s).
+
 ## 1.5.0 — 2026-12-06
 
 The daemon sweeps thread replies into the queue (ADR-22). A reply inside a task's thread was invisible to the worker until the owner flagged it — Slack channel history never returns thread replies, so the daemon only queued top-level messages.

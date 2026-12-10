@@ -29,9 +29,12 @@
 //   thread must not leak its replies in here.
 // - Errors are typed, never matched on message text by the daemon: Slack
 //   auth failures (`invalid_auth`, `token_revoked`, `account_inactive`)
-//   raise `SourceError(status=401)` so the daemon exits; a deleted parent
+//   raise `SourceError(status=401)` so the daemon retries them as transient
+//   (exiting only after 3 consecutive 401s); a deleted parent
 //   (`thread_not_found`) or channel (`channel_not_found`) raises
 //   `SourceError(status=404)` so the daemon drops the parent.
+//   On a 401 the error also carries the `www-authenticate` header and the
+//   response body, which the daemon logs (redacted) as the auth diagnostic.
 import { SourceError } from "./daemon.ts";
 import type { Channel, Config, Item, Source } from "./daemon.ts";
 
@@ -56,7 +59,14 @@ export function makeSource(config: Config): Source {
       throw new SourceError(`slack request failed: ${(e as Error).message}`);
     }
     // Attach the HTTP status: the daemon decides auth on it, never on text.
-    if (!res.ok) throw new SourceError(`slack HTTP ${res.status}`, res.status);
+    // On a 401 the daemon also logs the WWW-Authenticate header and the
+    // response body (redacted there) — a flapping gateway's challenge is
+    // the diagnostic that tells a transient 401 from a dead token.
+    if (!res.ok) {
+      const bodyText = await res.text();
+      throw new SourceError(`slack HTTP ${res.status}`, res.status,
+        res.headers.get("www-authenticate") ?? undefined, bodyText || undefined);
+    }
     const body: unknown = await res.json();
     if (!body || typeof body !== "object") throw new SourceError("slack: unexpected non-object response");
     const b = body as Record<string, unknown>;
@@ -69,7 +79,11 @@ export function makeSource(config: Config): Source {
       if (err === "invalid_auth" || err === "token_revoked" || err === "account_inactive") status = 401;
       else if (err === "thread_not_found" || err === "channel_not_found") status = 404;
       else if (err === "ratelimited") status = 429;
-      throw new SourceError(`slack ${method}: ${err}`, status);
+      // On a 401, carry the raw JSON body: the daemon logs it (redacted)
+      // as the auth diagnostic. No headers exist on this path — Slack
+      // answers API errors as HTTP 200.
+      throw new SourceError(`slack ${method}: ${err}`, status,
+        undefined, status === 401 ? JSON.stringify(b) : undefined);
     }
     return b;
   }

@@ -19,5 +19,7 @@
   },
   "thread_sweep_per_poll": 3,
   "thread_retention_days": 7,
-  "max_tracked_threads": 100
+  "max_tracked_threads": 100,
+  "auth_retry_backoff_secs": [15, 60, 180],
+  "max_consecutive_auth_failures": 3
 }

@@ -114,13 +114,25 @@ test("backoff caps and resets after recovery", async () => {
   expect(sleeps).toEqual([10000, 20000, 20000, 20000, 5000]);
 });
 
-test("a 401 is an auth error and exits immediately; message text is ignored", async () => {
-  const c = cfg({ max_failures: 5 });
+test("a 401 retries, then exits after 3 consecutive; message text is ignored", async () => {
+  // Spec (Dec 8): a 401 is transient until proven otherwise — retry with
+  // a fresh auth attempt, exit only after 3 consecutive 401s. Sweep off so
+  // the 401s hit the poll loop, not the upgrade seed.
+  const c = cfg({ max_failures: 5, thread_sweep_per_poll: 0 });
   const src = new FakeSource();
   src.fail("c1", 401, "expired");
-  const { result, logs } = await withLogs(() => daemon.run(c, src, { sleep: noSleep }));
+  const sleeps: number[] = [];
+  const { result, logs } = await withLogs(() =>
+    daemon.run(c, src, { sleep: async (ms) => { sleeps.push(ms); } }));
   expect(result).toBe(1);
   expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+  expect(src.calls.filter(([id]) => id === "c1")).toHaveLength(3); // initial + 2 retries
+  expect(sleeps).toEqual([60000, 60000]); // max(poll 60, step 15), max(poll 60, step 60)
+  expect(existsSync(join(sd(c), "last-seen.json"))).toBe(false);
+  const failed = logs.filter((l) => l.event === "poll_failed");
+  expect(failed.map((l) => l.attempt)).toEqual([1, 2, 3]);
+  expect(failed.map((l) => l.backoff_secs)).toEqual([15, 60, 180]);
+  expect(failed.every((l) => l.failure_kind === "auth" && l.phase === "poll")).toBe(true);
   expect(logs.some((l) => l.event === "auth_error")).toBe(true);
 
   const c2 = cfg({ state_dir_name: "s2", max_failures: 2 });
@@ -129,6 +141,122 @@ test("a 401 is an auth error and exits immediately; message text is ignored", as
   src2.fail("c2", 500, "id 401 failed");
   await withLogs(() => daemon.run(c2, src2, { sleep: noSleep }));
   expect(readJson(join(sd(c2), "error.json")).kind).toBe("consecutive_failures");
+});
+
+test("a single 401 then recovery: no exit, first backoff slept", async () => {
+  // Sweep off so the 401 hits the poll loop, not the upgrade seed.
+  const c = cfg({ max_failures: 5, poll_secs: 5, call_timeout_secs: 5, backoff_steps_secs: [10, 20],
+    thread_sweep_per_poll: 0, channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.fail("c1", 401, "expired");
+  const sleeps: number[] = [];
+  const { result, logs } = await withLogs(() => daemon.run(c, src, { maxPolls: 2, sleep: async (ms) => {
+    sleeps.push(ms);
+    src.recover("c1"); // the retry's fresh auth attempt succeeds
+  } }));
+  expect(result).toBe(0);
+  expect(sleeps).toEqual([15000]); // the 15s first step (poll floor is 5s)
+  expect(src.calls).toHaveLength(2);
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+  expect(typeof readJson(join(sd(c), "last-seen.json")).polled_at).toBe("string");
+  const failed = logs.filter((l) => l.event === "poll_failed");
+  expect(failed).toHaveLength(1);
+  expect(failed[0].attempt).toBe(1);
+  expect(failed[0].backoff_secs).toBe(15);
+  expect(failed[0].failure_kind).toBe("auth");
+  expect(failed[0].phase).toBe("poll");
+  expect(failed[0].secs_since_last_good_poll).toBeNull(); // no good cycle yet
+  expect(logs.some((l) => l.event === "poll_ok")).toBe(true);
+});
+
+test("a good cycle resets the 401 count", async () => {
+  // 401, good cycle, 401, good cycle — never 3 consecutive, never exits.
+  // Sweep off so the 401s hit the poll loop, not the upgrade seed.
+  const c = cfg({ max_failures: 10, poll_secs: 5, call_timeout_secs: 5, backoff_steps_secs: [10, 20],
+    thread_sweep_per_poll: 0, channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.fail("c1", 401, "expired");
+  const sleeps: number[] = [];
+  const { result } = await withLogs(() => daemon.run(c, src, { maxPolls: 4, sleep: async (ms) => {
+    sleeps.push(ms);
+    if (sleeps.length === 1) src.recover("c1"); // retry succeeds
+    else if (sleeps.length === 2) src.fail("c1", 401, "expired again"); // fail after the good cycle
+    else if (sleeps.length === 3) src.recover("c1");
+  } }));
+  expect(result).toBe(0);
+  expect(sleeps).toEqual([15000, 5000, 15000]); // auth backoff, poll interval, auth backoff
+  expect(src.calls).toHaveLength(4);
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
+});
+
+test("401 interleaved with other errors exits on auth", async () => {
+  // 401, 500, 401, 500, 401: no good cycle between the 401s, so the auth
+  // count reaches 3 — not the general give-up (only 2 non-auth failures).
+  // Sweep off so the upgrade seed cannot consume sequence entries first.
+  const c = cfg({ max_failures: 5, thread_sweep_per_poll: 0,
+    channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.failSeq("c1", [[401, "expired"], [500, "boom"], [401, "expired"], [500, "boom"], [401, "expired"]]);
+  const sleeps: number[] = [];
+  const { result, logs } = await withLogs(() =>
+    daemon.run(c, src, { sleep: async (ms) => { sleeps.push(ms); } }));
+  expect(result).toBe(1);
+  expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+  expect(src.calls).toHaveLength(5);
+  expect(sleeps).toEqual([60000, 60000, 60000, 120000]);
+  const failed = logs.filter((l) => l.event === "poll_failed");
+  expect(failed.map((l) => l.failure_kind ?? null)).toEqual(["auth", null, "auth", null, "auth"]);
+  expect(logs.at(-1)!.event).toBe("auth_error");
+});
+
+test("401 log fields and redaction", async () => {
+  // Spec point 2: each 401 logs status, WWW-Authenticate, body (no token
+  // values), uptime, and seconds since the last good cycle. One run:
+  // cycle 1 baselines (the last good cycle), cycle 2 401s, cycle 3 recovers.
+  const c = cfg({ max_failures: 5, poll_secs: 5, call_timeout_secs: 5, backoff_steps_secs: [10, 20],
+    channels: [{ id: "c1", name: "team-queue" }] });
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  const sleeps: number[] = [];
+  const { result, logs } = await withLogs(() => daemon.run(c, src, { maxPolls: 3, sleep: async (ms) => {
+    sleeps.push(ms);
+    if (sleeps.length === 1) {
+      src.fail("c1", 401, "expired",
+        { wwwAuthenticate: 'Bearer realm="api", error="invalid_token"',
+          body: '{"error": "invalid_auth", "token": "sk-live-0123456789abcdef"}' });
+    } else if (sleeps.length === 2) src.recover("c1");
+  } }));
+  expect(result).toBe(0);
+  expect(sleeps).toEqual([5000, 15000]); // poll interval, then the first auth backoff
+  expect(JSON.stringify(logs)).not.toContain("sk-live-0123456789abcdef");
+  const failed = logs.filter((l) => l.event === "poll_failed");
+  expect(failed).toHaveLength(1);
+  const f = failed[0];
+  expect(f.status).toBe(401);
+  expect(f.www_authenticate).toBe('Bearer realm="api", error="invalid_token"');
+  expect(f.body).toBe('{"error": "invalid_auth", "token": "<redacted>"}');
+  expect(typeof f.uptime_secs).toBe("number");
+  expect(f.uptime_secs).toBeGreaterThanOrEqual(0);
+  expect(typeof f.secs_since_last_good_poll).toBe("number");
+  expect(f.secs_since_last_good_poll).toBeGreaterThanOrEqual(0);
+  expect(f.failure_kind).toBe("auth");
+  expect(f.phase).toBe("poll");
+});
+
+test("auth config validation and defaults", () => {
+  const c = cfg();
+  expect(c.authRetryBackoffSecs).toEqual([15, 60, 180]);
+  expect(c.maxConsecutiveAuthFailures).toBe(3);
+  const c2 = cfg({ auth_retry_backoff_secs: [5, 10], max_consecutive_auth_failures: 2 });
+  expect(c2.authRetryBackoffSecs).toEqual([5, 10]);
+  expect(c2.maxConsecutiveAuthFailures).toBe(2);
+  const bad: Array<Record<string, unknown>> = [
+    { auth_retry_backoff_secs: [] }, { auth_retry_backoff_secs: [0] },
+    { auth_retry_backoff_secs: ["15"] }, { auth_retry_backoff_secs: [Number.NaN] },
+    { auth_retry_backoff_secs: [Number.POSITIVE_INFINITY] },
+    { max_consecutive_auth_failures: 0 }, { max_consecutive_auth_failures: 1.5 },
+  ];
+  for (const over of bad) expect(() => cfg(over)).toThrow(daemon.ConfigError);
 });
 
 test("a second instance is refused; a stale pidfile is replaced", async () => {
@@ -237,7 +365,8 @@ test("append lock timeout counts as a failure and does not advance the cursor", 
 test("slow cycle is logged", async () => {
   const c = cfg();
   let t = 0;
-  const ticks = [0, 12000, 12000];
+  // Ticks: startedAt, cycle start, lastGoodPoll, cycle end.
+  const ticks = [0, 0, 12000, 12000];
   const { logs } = await withLogs(() => daemon.run(c, new FakeSource(), {
     maxPolls: 1, sleep: noSleep, now: () => ticks[Math.min(t++, ticks.length - 1)] }));
   expect(logs.some((l) => l.event === "poll_slow" && l.level === "warn")).toBe(true);
@@ -415,7 +544,7 @@ test("thread fetch failure skipped, cycle succeeds", async () => {
   expect(queue(c).map((q) => q.text)).toEqual(["task", "reply"]);
 });
 
-test("thread fetch 401 exits with an auth marker", async () => {
+test("thread fetch 401 retries, then exits with an auth marker", async () => {
   const c = oneChannel();
   const src = new FakeSource();
   src.push("c1", "seed");
@@ -424,8 +553,12 @@ test("thread fetch 401 exits with an auth marker", async () => {
   await run1(c, src);
   src.pushReply(parent.id as string, "reply");
   src.failThread(parent.id as string, 401, "token expired");
-  expect(await run1(c, src)).toBe(1);
+  const before = src.threadCalls.length;
+  expect(await daemon.run(c, src, { sleep: noSleep })).toBe(1);
   expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
+  // The failing parent is fetched once per retry cycle (3 times); the
+  // healthy parent is also swept once on the first cycle before the 401.
+  expect(src.threadCalls.slice(before).filter(([id]) => id === parent.id)).toHaveLength(3);
 });
 
 test("thread config validation fails fast", () => {
@@ -726,7 +859,9 @@ test("thread pruning warns with counts", async () => {
 
 test("thread 401 exit saves threads, no duplicate", async () => {
   // Duet #6: threads.json is saved before the 401 exit, so a reply
-  // appended in that poll is not re-queued after the restart.
+  // appended in that poll is not re-queued after the restart. Now the
+  // exit comes after 3 consecutive 401s, not the first one: the reply
+  // queues on the first (retrying) cycle and stays queued once.
   const c = cfg({ channels: [{ id: "c1", name: "team-queue" }], thread_sweep_per_poll: 3 });
   const src = new FakeSource();
   src.push("c1", "seed");
@@ -741,7 +876,7 @@ test("thread 401 exit saves threads, no duplicate", async () => {
   const state = readJson(p);
   state.channels.c1[a.id as string].last_checked = "2026-01-01T00:00:00+00:00";
   writeFileSync(p, JSON.stringify(state));
-  expect(await run1(c, src)).toBe(1);
+  expect(await daemon.run(c, src, { sleep: noSleep })).toBe(1);
   expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
   expect(queue(c).map((q) => q.text)).toEqual(["task A", "task B", "reply A"]);
   expect(threadsState(c).c1[a.id as string].last_reply).toBe(reply.id);
@@ -838,15 +973,42 @@ test("thread seed failure does not create state", async () => {
   expect(existsSync(join(sd(c), "threads.json"))).toBe(true);
 });
 
-test("thread seed 401 exits", async () => {
-  // Duet #2, auth: a 401 during the seed exits cleanly like a poll 401 —
-  // and before any poll runs, so no poll_failed is logged.
+test("thread seed 401 retries, then exits", async () => {
+  // Duet #2, auth: a 401 during the seed retries under the same budget as
+  // a cycle 401 — and still before any cycle runs, so no poll_ok is logged.
   const c = oneChannel();
   const src = new FakeSource();
   src.push("c1", "seed");
   src.fail("c1", 401, "token expired");
-  const { result, logs } = await withLogs(() => run1(c, src));
+  const sleeps: number[] = [];
+  const { result, logs } = await withLogs(() =>
+    daemon.run(c, src, { sleep: async (ms) => { sleeps.push(ms); } }));
   expect(result).toBe(1);
   expect(readJson(join(sd(c), "error.json")).kind).toBe("auth");
-  expect(logs.some((l) => l.event === "poll_failed")).toBe(false);
+  expect(src.calls).toHaveLength(3); // 3 seed attempts
+  expect(sleeps).toEqual([60000, 60000]);
+  const failed = logs.filter((l) => l.event === "poll_failed");
+  expect(failed.map((l) => l.attempt)).toEqual([1, 2, 3]);
+  expect(failed.every((l) => l.phase === "seed")).toBe(true);
+  expect(logs.some((l) => l.event === "poll_ok")).toBe(false);
+});
+
+test("thread seed 401 retries, then succeeds", async () => {
+  // A gateway flap at startup: the seed 401s once, the retry's fresh auth
+  // attempt succeeds, the daemon starts normally.
+  const c = oneChannel();
+  const src = new FakeSource();
+  src.push("c1", "seed");
+  src.fail("c1", 401, "token expired");
+  const sleeps: number[] = [];
+  const { result } = await withLogs(() => daemon.run(c, src, { maxPolls: 1, sleep: async (ms) => {
+    sleeps.push(ms);
+    src.recover("c1");
+  } }));
+  expect(result).toBe(0);
+  expect(sleeps).toEqual([60000]);
+  // Failed seed + retry seed + the baseline cycle's fetch.
+  expect(src.calls).toHaveLength(3);
+  expect(existsSync(join(sd(c), "threads.json"))).toBe(true);
+  expect(existsSync(join(sd(c), "error.json"))).toBe(false);
 });

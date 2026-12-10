@@ -25,7 +25,21 @@
 //   call_timeout_secs    timeout for one source call; must be <= poll_secs.
 //                        The adapter enforces it (it receives the config).
 //   max_failures         consecutive failed cycles before giving up
-//                        (error.json, exit non-zero). A 401 exits at once.
+//                        (error.json, exit non-zero). A 401 is retried
+//                        first: see auth_retry_backoff_secs /
+//                        max_consecutive_auth_failures.
+//   auth_retry_backoff_secs optional, default [15, 60, 180]: sleeps between
+//                        consecutive 401 retries (floored by poll_secs, like
+//                        the general backoff); the first 401 sleeps step 0.
+//                        Each retry is a fresh source call, so an adapter
+//                        that re-authenticates per call gets a fresh auth
+//                        attempt.
+//   max_consecutive_auth_failures optional, default 3: consecutive 401s
+//                        with no good cycle between them before the daemon
+//                        gives up (error.json kind "auth", exit non-zero).
+//                        A good cycle resets the count; other errors
+//                        neither reset it nor count toward it (they have
+//                        their own max_failures budget).
 //                        One channel failing this many cycles in a row while
 //                        others succeed writes channel-warning.json but does
 //                        not exit.
@@ -58,8 +72,10 @@
 //   channel fails in one cycle (e.g. a 401 on every read) that cycle counts
 //   as a failure: the heartbeat is not written, and after max_failures such
 //   cycles in a row the daemon writes error.json and exits non-zero. A 401
-//   (credential-wide) exits immediately; an auth error on every channel in
-//   one cycle does too. A channel failing max_failures cycles in a row while
+//   (credential-wide) is retried first, with a fresh auth attempt each
+//   time, and exits only after max_consecutive_auth_failures (default 3)
+//   consecutive 401s; an auth error on every channel in one cycle counts
+//   the same way. A channel failing max_failures cycles in a row while
 //   others succeed gets channel-warning.json and the daemon keeps running.
 //   This is deliberately NOT error.json: error.json means the daemon gave up
 //   and must be restarted.
@@ -77,7 +93,12 @@
 // Credentials: read the source token from the environment or a secrets store
 // inside the adapter - never hard-code it, never commit it, keep it out of
 // logs and queue lines. An expired or revoked credential is a 401
-// SourceError; the daemon exits non-zero rather than retrying forever.
+// SourceError; the daemon retries it with a fresh auth attempt each time
+// (backoff `auth_retry_backoff_secs`) and exits non-zero after
+// `max_consecutive_auth_failures` consecutive 401s, so a dead credential
+// still surfaces instead of retrying forever. A 401 is transient more
+// often than it is fatal (a gateway flap, a token mid-rotation): the retry
+// exists because the first 401 is usually not the credential's fault.
 //
 // Starting the daemon: a supervised service (systemd, launchd) is fine in
 // normal environments. Only where network credentials are scoped to an
@@ -102,10 +123,18 @@ export type Channel = { id: string; name: string };
 
 export class SourceError extends Error {
   status?: number;
-  constructor(message: string, status?: number) {
+  /** The response's WWW-Authenticate header, when the adapter has it. */
+  wwwAuthenticate?: string;
+  /** The response body, when the adapter has it. The daemon logs it
+   *  redacted, so an adapter may pass the raw value here but must never
+   *  put a raw credential anywhere else. */
+  body?: string;
+  constructor(message: string, status?: number, wwwAuthenticate?: string, body?: string) {
     super(message);
     this.name = "SourceError";
     this.status = status;
+    this.wwwAuthenticate = wwwAuthenticate;
+    this.body = body;
   }
 }
 
@@ -133,6 +162,8 @@ export type Config = {
   slowCallSecs: number;
   callTimeoutSecs: number;
   maxFailures: number;
+  authRetryBackoffSecs: number[];
+  maxConsecutiveAuthFailures: number;
   channels: Channel[];
   adapter: string;
   adapterOptions: Record<string, unknown>;
@@ -143,6 +174,15 @@ export type Config = {
   maxTrackedThreads: number;
   baseDir: string;
 };
+
+// The 401 retry ladder (Duet spec, Dec 8): sleeps between consecutive 401
+// retries, floored by poll_secs. With the default max of 3 the daemon
+// sleeps 15s after the 1st 401, 60s after the 2nd, and exits on the 3rd —
+// the 180s rung applies only if maxConsecutiveAuthFailures is raised.
+// One place: parseConfig defaults below read these, and the header comment
+// states them by name, not by value.
+const DEFAULT_AUTH_RETRY_BACKOFF_SECS: number[] = [15, 60, 180];
+const DEFAULT_MAX_CONSECUTIVE_AUTH_FAILURES = 3;
 
 /** The source adapter. Items are opaque to the daemon. */
 export interface Source {
@@ -179,7 +219,10 @@ export interface Source {
    *  it. Throw SourceError on failure (auth as status 401, a deleted
    *  parent as status 404 - the daemon drops it); the daemon skips a
    *  failed thread and treats a 401 as a credential-wide failure, so it
-   *  exits. */
+   *  retries it (exiting only after `maxConsecutiveAuthFailures`
+   *  consecutive 401s). Attach the response's WWW-Authenticate header and
+   *  body to the SourceError when you have them — the daemon logs them
+   *  redacted so the next 401 can be diagnosed from the log alone. */
   fetchThread?(channel: Channel, parentCursor: string, since: string): Promise<Item[]>;
 }
 
@@ -231,6 +274,15 @@ export function parseConfig(raw: unknown, baseDir = "."): Config {
   if (typeof maxFailures !== "number" || !Number.isInteger(maxFailures) || maxFailures < 1) {
     throw new ConfigError("config: max_failures must be an integer >= 1");
   }
+  const authSteps = o.auth_retry_backoff_secs ?? DEFAULT_AUTH_RETRY_BACKOFF_SECS;
+  if (!Array.isArray(authSteps) || authSteps.length === 0 ||
+      authSteps.some((s) => typeof s !== "number" || !Number.isFinite(s) || !(s > 0))) {
+    throw new ConfigError("config: auth_retry_backoff_secs must be a non-empty list of positive finite numbers");
+  }
+  const authMax = o.max_consecutive_auth_failures ?? DEFAULT_MAX_CONSECUTIVE_AUTH_FAILURES;
+  if (typeof authMax !== "number" || !Number.isInteger(authMax) || authMax < 1) {
+    throw new ConfigError("config: max_consecutive_auth_failures must be an integer >= 1");
+  }
   const chans = o.channels;
   if (!Array.isArray(chans) || chans.length === 0) {
     throw new ConfigError("config: channels must be a non-empty list of {id, name}");
@@ -265,6 +317,8 @@ export function parseConfig(raw: unknown, baseDir = "."): Config {
     slowCallSecs,
     callTimeoutSecs,
     maxFailures,
+    authRetryBackoffSecs: authSteps as number[],
+    maxConsecutiveAuthFailures: authMax,
     channels,
     adapter: o.adapter,
     adapterOptions: options as Record<string, unknown>,
@@ -456,6 +510,57 @@ export function isAuthError(e: unknown): boolean {
 const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const errStatus = (e: unknown) => (e as { status?: unknown } | null)?.status ?? null;
 
+/** Scrub a 401 diagnostic value before it reaches the log: mask labeled
+ *  credentials (`Bearer <token>`, `token=<...>`, `api-key: <...>`) and
+ *  truncate. This is redaction, not classification — auth is still decided
+ *  on status alone. A bare token with no label cannot be recognized here;
+ *  adapters must not put raw credentials in the body field (the
+ *  SourceError docstring says so). Returns undefined for a missing value,
+ *  so callers can omit the field instead of logging null. */
+function redactAuthValue(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  let s = String(value);
+  // A Bearer credential is a long token (JWTs, API keys); a Bearer
+  // *challenge* (`Bearer realm="...", error="invalid_token"`) has only
+  // short words after it and must stay readable — it is the diagnosis.
+  s = s.replace(/(bearer\s+)[A-Za-z0-9._\-~+/=]{16,}/gi, "$1<redacted>");
+  // A credential key (quoted or not, JSON or `k=v`) redacts its value
+  // whatever its length; the word boundary keeps `invalid_token` (a
+  // value, not a key) untouched.
+  s = s.replace(/\b((?:api[-_]?key|access[_-]?token|token|secret)["']?\s*[:=]\s*["']?)[^\s"',;}]+/gi,
+    "$1<redacted>");
+  return s.slice(0, 500);
+}
+
+/** The fields every 401 log line carries (spec, Dec 8): status, the
+ *  WWW-Authenticate header and response body when the adapter supplied
+ *  them (redacted), daemon uptime, and seconds since the last good poll.
+ *  `phase` is "poll" or "seed" so a startup 401 does not read as a poll
+ *  failure. The caller logs these on the `poll_failed` event — that event
+ *  name is load-bearing: the watchdog treats a daemon as backing off
+ *  (not hung) only when its last log line is a `poll_failed`. */
+function authLogFields(e: unknown, opts: { phase: string; attempt: number; maxAttempts: number;
+  backoffSecs: number; startedAt: number; lastGoodPoll: number | null; now: () => number }):
+  Record<string, unknown> {
+  const fields: Record<string, unknown> = {
+    attempt: opts.attempt,
+    max_failures: opts.maxAttempts,
+    backoff_secs: opts.backoffSecs,
+    error: redactAuthValue(errMsg(e)),
+    status: errStatus(e),
+    failure_kind: "auth",
+    phase: opts.phase,
+    uptime_secs: Math.round(((opts.now() - opts.startedAt) / 1000) * 10) / 10,
+    secs_since_last_good_poll: opts.lastGoodPoll === null
+      ? null : Math.round(((opts.now() - opts.lastGoodPoll) / 1000) * 10) / 10,
+  };
+  const www = redactAuthValue((e as { wwwAuthenticate?: unknown } | null)?.wwwAuthenticate);
+  if (www !== undefined) fields.www_authenticate = www;
+  const body = redactAuthValue((e as { body?: unknown } | null)?.body);
+  if (body !== undefined) fields.body = body;
+  return fields;
+}
+
 // --------------------------------------------------------------------------
 // Thread-reply sweep
 
@@ -545,8 +650,8 @@ async function seedThreads(c: Config, source: Source, threads: Threads): Promise
   // is already past the channel cursor, so the worker would never see them
   // otherwise. Returns parents registered. Best-effort per channel: a
   // non-auth failure warns and moves on (the poll loop still runs); a 401
-  // propagates so run() exits cleanly instead of polling on a dead
-  // credential.
+  // propagates so run() retries it under the auth budget instead of polling
+  // on a dead credential.
   let seeded = 0;
   for (const ch of c.channels) {
     let items: Item[];
@@ -819,7 +924,7 @@ export type RunOptions = {
 };
 
 /** The daemon loop. Resolves with the process exit code (0 = clean stop or
- *  max polls reached, 1 = gave up or auth error). Throws LockError if
+ *  max polls reached, 1 = gave up or persistent auth error). Throws LockError if
  *  another instance holds the pidfile. */
 export async function run(c: Config, source: Source, opts: RunOptions = {}): Promise<number> {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
@@ -845,24 +950,50 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
     let threads: Threads = {};
     let needsSeed = false;
     if (sweepOn) ({ threads, needsSeed } = loadThreads(c));
+    let failures = 0;
+    // Consecutive 401s with no good cycle between them. A 401 is retried
+    // with a fresh auth attempt each time (each cycle is a fresh source
+    // call); only a run of maxConsecutiveAuthFailures gives up. Separate
+    // from `failures`: other errors neither reset this count nor count
+    // toward it.
+    let authFailures = 0;
+    let polls = 0;
+    const startedAt = now();
+    let lastGoodPoll: number | null = null;
+    const authStepFor = (n: number) =>
+      c.authRetryBackoffSecs[Math.min(n - 1, c.authRetryBackoffSecs.length - 1)];
     if (sweepOn && needsSeed) {
       // Upgrade seed: threads.json was missing or unreadable, so parents
       // posted before the sweep existed are invisible to the channel
       // cursor. A failed seed must not create the file (the next start
-      // re-seeds), so save only if a parent registered.
-      try {
-        if (await seedThreads(c, source, threads) > 0) saveThreads(c, threads);
-      } catch (e) {
-        if (isCredentialError(e)) {
-          writeError(c, "auth", e);
-          log("error", "auth_error", { detail: "exiting - check the credential" });
-          return 1;
+      // re-seeds), so save only if a parent registered. A 401 here retries
+      // under the same budget as a cycle 401: a gateway flap at startup is
+      // the same flap mid-run.
+      for (;;) {
+        try {
+          if (await seedThreads(c, source, threads) > 0) saveThreads(c, threads);
+          authFailures = 0; // a clean seed proves the credential works
+          break;
+        } catch (e) {
+          if (isCredentialError(e)) {
+            authFailures++;
+            const step = authStepFor(authFailures);
+            log("warn", "poll_failed", authLogFields(e, { phase: "seed", attempt: authFailures,
+              maxAttempts: c.maxConsecutiveAuthFailures, backoffSecs: step,
+              startedAt, lastGoodPoll, now }));
+            if (authFailures >= c.maxConsecutiveAuthFailures) {
+              writeError(c, "auth", redactAuthValue(errMsg(e)));
+              log("error", "auth_error", { detail: "exiting - check the credential" });
+              return 1;
+            }
+            await sleep(Math.max(1000, Math.max(c.pollSecs, step) * 1000));
+            continue;
+          }
+          log("warn", "thread_seed_failed", { error: errMsg(e).slice(0, 500), status: errStatus(e) });
+          break;
         }
-        log("warn", "thread_seed_failed", { error: errMsg(e).slice(0, 500), status: errStatus(e) });
       }
     }
-    let failures = 0;
-    let polls = 0;
     const channelFailures: Record<string, number> = {};
     while (true) {
       if (existsSync(stopFile(c))) {
@@ -874,72 +1005,100 @@ export async function run(c: Config, source: Source, opts: RunOptions = {}): Pro
       const stepFor = (n: number) => c.backoffStepsSecs[Math.min(n - 1, c.backoffStepsSecs.length - 1)];
       try {
         const res = await pollOnce(c, source, lastSeen, false, sweepOn ? threads : undefined);
-        // Exit at once only for a credential-wide failure (a 401 on any
-        // channel) or when an auth error hit every channel in the cycle.
+        // A 401 anywhere in the cycle fails the cycle as auth: no
+        // heartbeat, no cursor advance, no channel-warning for it — the
+        // same as the Python daemon, which aborts the pass on the first
+        // channel failure. Retry with a fresh auth attempt; exit only
+        // after maxConsecutiveAuthFailures in a row.
         if (res.credentialError || (res.authError && res.failedChannels === c.channels.length)) {
-          // Exiting with replies already appended but thread state still
-          // in memory: persist it first, or the restart re-queues them
-          // (at-least-once delivery means a duplicate, not a loss - but a
-          // clean exit need not pay it).
+          const authErr = res.credentialError ?? res.authError;
+          authFailures++;
+          const step = authStepFor(authFailures);
+          log("warn", "poll_failed", authLogFields(authErr, { phase: "poll", attempt: authFailures,
+            maxAttempts: c.maxConsecutiveAuthFailures, backoffSecs: step,
+            startedAt, lastGoodPoll, now }));
+          // Exiting — or retrying — with replies already appended but
+          // thread state still in memory: persist it first, or the
+          // restart re-queues them (at-least-once delivery means a
+          // duplicate, not a loss - but a clean exit need not pay it).
           if (sweepOn) saveThreadsBestEffort(c, threads);
-          writeError(c, "auth", res.credentialError ?? res.authError);
-          log("error", "auth_error", { detail: "exiting - check the credential" });
-          return 1;
-        }
-        // Per-channel consecutive failures: a channel that keeps failing
-        // while others succeed is flagged but does not stop the daemon.
-        for (const ch of c.channels) {
-          channelFailures[ch.id] = res.failedIds.has(ch.id) ? (channelFailures[ch.id] ?? 0) + 1 : 0;
-          if (channelFailures[ch.id] === c.maxFailures && res.failedChannels < c.channels.length) {
-            log("warn", "channel_warning", { channel: ch.name, failures: c.maxFailures,
-              detail: "channel-warning.json written, daemon keeps running" });
+          if (authFailures >= c.maxConsecutiveAuthFailures) {
+            writeError(c, "auth", redactAuthValue(errMsg(authErr)));
+            log("error", "auth_error", { detail: "exiting - check the credential" });
+            return 1;
+          }
+          backoffSecs = step;
+        } else {
+          // Per-channel consecutive failures: a channel that keeps failing
+          // while others succeed is flagged but does not stop the daemon.
+          for (const ch of c.channels) {
+            channelFailures[ch.id] = res.failedIds.has(ch.id) ? (channelFailures[ch.id] ?? 0) + 1 : 0;
+            if (channelFailures[ch.id] === c.maxFailures && res.failedChannels < c.channels.length) {
+              log("warn", "channel_warning", { channel: ch.name, failures: c.maxFailures,
+                detail: "channel-warning.json written, daemon keeps running" });
+            }
+          }
+          const failing = c.channels.filter((ch) => (channelFailures[ch.id] ?? 0) >= c.maxFailures).map((ch) => ch.name);
+          if (failing.length > 0 && res.failedChannels < c.channels.length) {
+            atomicWriteJson(warnFile, { kind: "channel_failing", channels: failing, at: new Date().toISOString() });
+          } else if (failing.length === 0 && existsSync(warnFile)) {
+            try { unlinkSync(warnFile); } catch { /* already gone */ }
+            log("info", "channel_recovered", { detail: "channel-warning.json removed" });
+          }
+          if (res.failedChannels === c.channels.length) {
+            // Every channel failed: the daemon is effectively dead, so this
+            // counts as a cycle failure. No heartbeat.
+            failures++;
+            backoffSecs = stepFor(failures);
+            log("warn", "poll_failed", { attempt: failures, max_failures: c.maxFailures, backoff_secs: backoffSecs,
+              error: `all ${c.channels.length} channel(s) failed` });
+            if (failures >= c.maxFailures) {
+              if (sweepOn) saveThreadsBestEffort(c, threads);
+              writeError(c, "consecutive_failures", "all channels failed");
+              log("error", "give_up", { failures });
+              return 1;
+            }
+          } else {
+            lastSeen = res.next;
+            // Heartbeat on every successful cycle, even a quiet one.
+            saveLastSeen(c, lastSeen);
+            if (sweepOn) saveThreads(c, threads);
+            failures = 0;
+            authFailures = 0;
+            lastGoodPoll = now();
+            log("info", "poll_ok", { queued: res.queued, failed_channels: res.failedChannels,
+              duration_ms: now() - start });
           }
         }
-        const failing = c.channels.filter((ch) => (channelFailures[ch.id] ?? 0) >= c.maxFailures).map((ch) => ch.name);
-        if (failing.length > 0 && res.failedChannels < c.channels.length) {
-          atomicWriteJson(warnFile, { kind: "channel_failing", channels: failing, at: new Date().toISOString() });
-        } else if (failing.length === 0 && existsSync(warnFile)) {
-          try { unlinkSync(warnFile); } catch { /* already gone */ }
-          log("info", "channel_recovered", { detail: "channel-warning.json removed" });
-        }
-        if (res.failedChannels === c.channels.length) {
-          // Every channel failed: the daemon is effectively dead, so this
-          // counts as a cycle failure. No heartbeat.
+      } catch (e) {
+        if (isAuthError(e)) {
+          // Transient until proven otherwise: a gateway flap or a token
+          // mid-rotation 401s once and recovers. Retry with a fresh auth
+          // attempt; exit only after maxConsecutiveAuthFailures in a row.
+          // A 401 does not touch the general `failures` budget.
+          authFailures++;
+          const step = authStepFor(authFailures);
+          log("warn", "poll_failed", authLogFields(e, { phase: "poll", attempt: authFailures,
+            maxAttempts: c.maxConsecutiveAuthFailures, backoffSecs: step,
+            startedAt, lastGoodPoll, now }));
+          if (sweepOn) saveThreadsBestEffort(c, threads);
+          if (authFailures >= c.maxConsecutiveAuthFailures) {
+            writeError(c, "auth", redactAuthValue(errMsg(e)));
+            log("error", "auth_error", { detail: "exiting - check the credential" });
+            return 1;
+          }
+          backoffSecs = step;
+        } else {
           failures++;
           backoffSecs = stepFor(failures);
           log("warn", "poll_failed", { attempt: failures, max_failures: c.maxFailures, backoff_secs: backoffSecs,
-            error: `all ${c.channels.length} channel(s) failed` });
+            error: errMsg(e).slice(0, 500), status: errStatus(e) });
           if (failures >= c.maxFailures) {
             if (sweepOn) saveThreadsBestEffort(c, threads);
-            writeError(c, "consecutive_failures", "all channels failed");
+            writeError(c, "consecutive_failures", e);
             log("error", "give_up", { failures });
             return 1;
           }
-        } else {
-          lastSeen = res.next;
-          // Heartbeat on every successful cycle, even a quiet one.
-          saveLastSeen(c, lastSeen);
-          if (sweepOn) saveThreads(c, threads);
-          failures = 0;
-          log("info", "poll_ok", { queued: res.queued, failed_channels: res.failedChannels,
-            duration_ms: now() - start });
-        }
-      } catch (e) {
-        failures++;
-        backoffSecs = stepFor(failures);
-        log("warn", "poll_failed", { attempt: failures, max_failures: c.maxFailures, backoff_secs: backoffSecs,
-          error: errMsg(e).slice(0, 500), status: errStatus(e) });
-        if (isAuthError(e)) {
-          if (sweepOn) saveThreadsBestEffort(c, threads);
-          writeError(c, "auth", e);
-          log("error", "auth_error", { detail: "exiting - check the credential" });
-          return 1;
-        }
-        if (failures >= c.maxFailures) {
-          if (sweepOn) saveThreadsBestEffort(c, threads);
-          writeError(c, "consecutive_failures", e);
-          log("error", "give_up", { failures });
-          return 1;
         }
       }
       const cycleMs = now() - start;
