@@ -7,7 +7,7 @@ from daemon import Channel, Config, SourceError
 
 
 class FakeSource:
-    def __init__(self, self_id: str = "bot") -> None:
+    def __init__(self, self_id: str = "bot", with_refresh: bool = True) -> None:
         self.self_id = self_id
         self.items: dict[str, list[dict[str, Any]]] = {}  # oldest first
         self.errors: dict[str, Exception] = {}  # persistent until cleared
@@ -16,7 +16,19 @@ class FakeSource:
         self.threads: dict[str, list[dict[str, Any]]] = {}  # parent id -> replies, oldest first
         self.thread_errors: dict[str, Exception] = {}  # persistent until cleared
         self.thread_calls: list[str] = []
+        self.refresh_calls: list[str] = []
+        self.refresh_error: Exception | None = None
+        if not with_refresh:
+            # No refresh_auth at all: the daemon must behave exactly as
+            # before (retry with the same credential).
+            self.refresh_auth = None  # type: ignore[assignment]
         self._seq = 0
+
+    def refresh_auth(self) -> None:
+        """Re-fetch the credential (test seam): count the call, optionally fail."""
+        self.refresh_calls.append("refresh")
+        if self.refresh_error is not None:
+            raise self.refresh_error
 
     def push(self, channel_id: str, text: str, author: str = "alice") -> dict[str, Any]:
         self._seq += 1

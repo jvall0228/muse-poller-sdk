@@ -2,7 +2,18 @@
 
 Config (`adapter_options`):
   token_env  - name of the environment variable holding the bot token
+  token_file - path to a file holding the bot token (takes precedence over
+               token_env; re-read on refresh — the rotation path, since an
+               env var cannot change under a running process). Write it
+               atomically (temp file, then rename): a refresh that reads
+               an empty or partial file replaces the cached token and
+               costs a ladder rung.
   self_id    - the bot's own user id (its lines are never queued)
+
+Token reuse: the token is read once at construction and reused for every
+call; it is re-read only in `refresh_auth`, which the daemon calls after a
+401 before retrying — so the retry is a fresh-auth attempt, not a replay
+with the same dead token.
 
 Expected API: conversations.history / conversations.replies. History is
 newest first; thread replies come back oldest first and are reversed here,
@@ -38,6 +49,7 @@ Thread handling (the sweep contract - see `Source.fetch_thread`):
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -52,15 +64,41 @@ _PAGE = 200  # conversations.replies max per page
 class SlackSource:
     def __init__(self, config: Config):
         opts = config.adapter_options
-        self.token = os.environ.get(str(opts.get("token_env", "")), "")
+        self.token_env = str(opts.get("token_env", ""))
+        self.token_file = str(opts.get("token_file", "") or "")
         self.self_id = opts.get("self_id")
         self.timeout = config.call_timeout_secs
+        self.token = self._read_token()
 
-    def _api(self, method: str, params: dict[str, str]) -> dict[str, Any]:
+    def _read_token(self) -> str:
+        """The token from its source: the file when `token_file` is set,
+        else the env var. Empty when the source is absent (a missing file,
+        an unset var) — callers, not this helper, decide that an empty
+        token after a refresh is an error."""
+        if self.token_file:
+            try:
+                with open(self.token_file, encoding="utf-8") as f:
+                    return f.read().strip()
+            except OSError:
+                return ""
+        return os.environ.get(self.token_env, "")
+
+    def refresh_auth(self) -> None:
+        """Re-fetch the token so the daemon's 401 retry is a fresh-auth
+        attempt. Raises SourceError(401) when the refresh yields no token
+        (the daemon logs it as auth_refresh_failed and keeps counting the
+        original 401s). Never includes the token in the message."""
+        self.token = self._read_token()
+        if not self.token:
+            raise SourceError("slack token unavailable after refresh", status=401)
+
+    def _api(self, method: str, params: dict[str, str],
+             timeout: float | None = None) -> dict[str, Any]:
         url = f"{_API}/{method}?{urllib.parse.urlencode(params)}"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(
+                    req, timeout=self.timeout if timeout is None else timeout) as resp:
                 body = json.load(resp)
         except urllib.error.HTTPError as e:
             # Attach the HTTP status: the daemon decides auth on it, never on text.
@@ -150,15 +188,21 @@ class SlackSource:
         # until exhausted, then reverse. The daemon advances last_reply past
         # everything returned, so returning one page would lose replies on a
         # thread past a page. The cursor guard stops a buggy next_cursor
-        # from looping forever; the call timeout bounds the whole fetch.
+        # from looping forever. One call timeout bounds the whole fetch:
+        # each page gets the time left on that deadline, so a long thread
+        # takes at most one timeout, not pages x timeout.
+        deadline = time.monotonic() + self.timeout
         out: list[dict[str, Any]] = []
         cursor: str | None = None
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SourceError("thread fetch deadline exceeded")
             params = {"channel": channel.id, "ts": parent_cursor,
                       "oldest": since, "limit": str(_PAGE)}
             if cursor:
                 params["cursor"] = cursor
-            body = self._api("conversations.replies", params)
+            body = self._api("conversations.replies", params, timeout=remaining)
             messages = body.get("messages", [])
             if not isinstance(messages, list):
                 raise SourceError("slack: messages is not a list")

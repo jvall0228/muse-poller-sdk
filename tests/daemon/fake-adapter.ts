@@ -10,8 +10,21 @@ export class FakeSource implements Source {
   threads: Record<string, Item[]> = {}; // parent id -> replies, oldest first
   threadErrors: Record<string, Error> = {}; // persistent until recovered
   threadCalls: Array<[string, string]> = [];
+  refreshCalls: string[] = [];
+  refreshError: Error | null = null;
+  refreshAuth: (() => void | Promise<void>) | undefined;
   private seq = 0;
-  constructor(public selfId = "bot") {}
+  constructor(public selfId = "bot", withRefresh = true) {
+    if (withRefresh) {
+      // Re-fetch the credential (test seam): count the call, optionally fail.
+      this.refreshAuth = () => {
+        this.refreshCalls.push("refresh");
+        if (this.refreshError) throw this.refreshError;
+      };
+    }
+    // Without refreshAuth the daemon must behave exactly as before (retry
+    // with the same credential): the property stays undefined.
+  }
 
   push(channelId: string, text: string, author = "alice"): Item {
     const item: Item = { id: String(++this.seq), author_id: author, text };
