@@ -39,9 +39,73 @@ class CredentialError(RuntimeError):
 
 
 def _http_status_of(error: Exception) -> int | None:
-    """The HTTP status carried by an McpError message, if any."""
+    """The HTTP status carried by an McpError, if any: the structured
+    attribute when send() captured one, else the message text (errors
+    constructed without diagnostics still parse)."""
+    status = getattr(error, "http_status", None)
+    if isinstance(status, int):
+        return status
     m = re.search(r"MCP returned HTTP (\d+)", str(error))
     return int(m.group(1)) if m else None
+
+
+# Response headers worth carrying into a 401 diagnostic: the auth
+# challenge, the edge request id (cf-ray, for correlating with
+# gateway-side logs), and what answered (server/content-type).
+# Allowlist only — request headers are never captured, and response
+# headers outside this list (cookies, session ids) never leave the
+# client.
+_DIAGNOSTIC_HEADERS = ("www-authenticate", "cf-ray", "server",
+                       "content-type", "retry-after", "date")
+_DIAGNOSTIC_BODY_CAP = 512  # bytes of error body kept as a snippet
+_DIAGNOSTIC_HEADER_CAP = 200  # chars per header value
+
+
+def _http_diagnostics(
+        error: urllib.error.HTTPError) -> tuple[dict[str, str], str | None]:
+    """Allowlisted headers + a capped body snippet from an HTTP error.
+
+    A bare "HTTP 401" cannot say which layer rejected the request —
+    an edge auth challenge, the gateway itself, or the MCP session
+    layer. The WWW-Authenticate challenge, the edge request id, and
+    the error body are what distinguish them, so they travel with the
+    McpError to the daemon's log (redacted there). Capture must never
+    mask the original error: the body read is bounded and every
+    failure here degrades to a missing field."""
+    headers: dict[str, str] = {}
+    try:
+        raw_headers = error.headers
+        if raw_headers is not None:
+            for name in _DIAGNOSTIC_HEADERS:
+                value = raw_headers.get(name)
+                if value:
+                    # Collapse whitespace/control chars: a header value
+                    # must not be able to forge log structure.
+                    headers[name] = " ".join(str(value).split())[
+                        :_DIAGNOSTIC_HEADER_CAP]
+    except Exception:  # noqa: BLE001 - diagnostics never mask the error
+        headers = {}
+    body = None
+    try:
+        raw = error.read(_DIAGNOSTIC_BODY_CAP)
+        if raw:
+            body = raw.decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - a failed body read is just absent
+        body = None
+    return headers, body
+
+
+def _diagnostic_fields(error: Exception) -> dict:
+    """The serve-protocol diagnostic fields for an McpError, omitting
+    whatever was not captured."""
+    fields = {}
+    headers = getattr(error, "http_headers", None)
+    if headers:
+        fields["http_headers"] = headers
+    body = getattr(error, "http_body", None)
+    if body:
+        fields["http_body"] = body
+    return fields
 
 
 def _answer(resp: dict) -> bool:
@@ -56,7 +120,18 @@ def _answer(resp: dict) -> bool:
 
 
 class McpError(RuntimeError):
-    """A transport or protocol failure with no automatic replay."""
+    """A transport or protocol failure with no automatic replay. An
+    HTTP failure also carries structured diagnostics (status,
+    allowlisted response headers, capped body snippet) for the
+    daemon's auth log; the message text stays a fixed literal."""
+
+    def __init__(self, message: str, *, http_status: int | None = None,
+                 http_headers: dict[str, str] | None = None,
+                 http_body: str | None = None):
+        super().__init__(message)
+        self.http_status = http_status
+        self.http_headers = http_headers
+        self.http_body = http_body
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -151,7 +226,12 @@ class Client:
                     raise McpError("MCP server did not accept the initialization notification")
                 return self.read_result(response, request_id)
         except urllib.error.HTTPError as error:
-            raise McpError(f"MCP returned HTTP {error.code}; the operation was not replayed") from None
+            headers, body = _http_diagnostics(error)
+            raise McpError(
+                f"MCP returned HTTP {error.code}; the operation was not replayed",
+                http_status=error.code,
+                http_headers=headers or None,
+                http_body=body) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise McpError("MCP request did not complete; check any write before retrying") from None
 
@@ -217,12 +297,18 @@ def serve(settings: Settings):
     Protocol (one JSON object per line, stdin -> stdout):
       request:  {"id": <n>, "tool": "<name>", "arguments": {...}}
       response: {"id": <n>, "ok": true, "result": {...}}
-                {"id": <n>, "ok": false, "error": "<msg>", "http_status": <n>?}
+                {"id": <n>, "ok": false, "error": "<msg>", "http_status": <n>?,
+                 "http_headers": {...}?, "http_body": "<snippet>"?}
       ready:    {"ready": true} — printed once after initialize succeeds.
-      not-ready: {"ready": false, "error": "<fixed msg>", "http_status": <n>|null}
+      not-ready: {"ready": false, "error": "<fixed msg>", "http_status": <n>|null,
+                  "http_headers": {...}?, "http_body": "<snippet>"?}
                 — printed instead of ready when initialize fails, then
                 the process exits 1. The adapter maps http_status 401 to
                 an auth error; anything else is a generic startup failure.
+    http_headers/http_body are the HTTP error's diagnostics (allowlisted
+    response headers, capped body snippet) when the gateway answered
+    with an HTTP error; they are omitted otherwise. They exist so a 401
+    log line can say which layer rejected the request.
     serve() answers reads only (settings tools.serve_tools): the adapter
     resends a call once when the child dies mid-call, which is safe only
     for reads. The same MCP session serves every call, so the gateway
@@ -241,7 +327,8 @@ def serve(settings: Settings):
         # Every McpError message in this file is a fixed literal (the
         # only variable part is the HTTP code), so it is safe to print.
         _answer({"ready": False, "error": str(e),
-                 "http_status": _http_status_of(e)})
+                 "http_status": _http_status_of(e),
+                 **_diagnostic_fields(e)})
         return 1
     except CredentialError:
         # Credential-helper text is external (it can carry the
@@ -290,6 +377,7 @@ def serve(settings: Settings):
             status = _http_status_of(e)
             if status is not None:
                 resp["http_status"] = status
+            resp.update(_diagnostic_fields(e))
             if not _answer(resp):
                 return 1
             continue
