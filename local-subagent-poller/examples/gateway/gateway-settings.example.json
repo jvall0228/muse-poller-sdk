@@ -1,0 +1,33 @@
+{
+    "auth": {
+        "mode": "bearer",
+        "token_env": "GATEWAY_TOKEN"
+    },
+    "endpoint": "https://gateway.example.com/mcp",
+    "request_timeout_secs": 45,
+    "target": {
+        "bot_id": "bot-user-id",
+        "channels": [
+            {
+                "id": "chan-queue",
+                "name": "queue"
+            },
+            {
+                "id": "chan-results",
+                "name": "results"
+            }
+        ]
+    },
+    "tools": {
+        "extra_read_tools": [
+            "chat_whoami",
+            "chat_list_channels"
+        ],
+        "extra_tools": [
+            "chat_post_message",
+            "chat_reply_in_thread"
+        ],
+        "read_channel": "chat_read_channel",
+        "read_thread": "chat_read_thread"
+    }
+}
