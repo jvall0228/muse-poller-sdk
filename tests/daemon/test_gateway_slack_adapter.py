@@ -6,10 +6,13 @@ per-tool call counts persist in a counts file, so behaviors that fire once
 (error401_times, die_without_response_times) fire once across respawns.
 
 Behavior file shape: {"no_ready": bool, "not_ready": {"http_status": N,
-"error": str} | bool, "actions": {tool: action}}.
+"error": str, "http_headers": {...}, "http_body": str} | bool,
+"actions": {tool: action}}.
 An action: {"body": {...}} (default {"messages": []}), {"results": [...]},
 {"is_error": bool} (the result's text becomes the call error),
-{"error401_times": N}, {"http_status": N, "http_status_times": M}
+{"error401_times": N} (with optional "http_headers"/"http_body"
+diagnostics passed through on the 401 line),
+{"http_status": N, "http_status_times": M}
 (a transport HTTP error other than 401),
 {"die_without_response_times": N},
 {"die_after_response": N}, {"sleep": secs}.
@@ -53,8 +56,12 @@ if nr:
     # A startup failure reported as a structured not-ready line (the
     # round-2 protocol): {"ready": false, "error": ..., "http_status": N}.
     if isinstance(nr, dict):
-        print(json.dumps({"ready": False, "error": nr.get("error", "startup failed"),
-                          "http_status": nr.get("http_status")}), flush=True)
+        line = {"ready": False, "error": nr.get("error", "startup failed"),
+                "http_status": nr.get("http_status")}
+        for key in ("http_headers", "http_body"):
+            if key in nr:
+                line[key] = nr[key]
+        print(json.dumps(line), flush=True)
     else:
         print(json.dumps({"ready": False, "error": "startup failed",
                           "http_status": None}), flush=True)
@@ -91,9 +98,13 @@ for line in sys.stdin:
     if n < action.get("die_without_response_times", 0):
         sys.exit(0)
     if n < action.get("error401_times", 0):
-        print(json.dumps({"id": req["id"], "ok": False,
-                          "error": "MCP returned HTTP 401; the operation was not replayed",
-                          "http_status": 401}), flush=True)
+        line = {"id": req["id"], "ok": False,
+                "error": "MCP returned HTTP 401; the operation was not replayed",
+                "http_status": 401}
+        for key in ("http_headers", "http_body"):
+            if key in action:
+                line[key] = action[key]
+        print(json.dumps(line), flush=True)
         continue
     hs = action.get("http_status")
     if hs and n < action.get("http_status_times", 0):
@@ -282,6 +293,108 @@ def test_gateway_http_401_maps_to_401(fake_client):
     assert ei.value.status == 401
 
 
+def test_gateway_http_401_carries_diagnostics(fake_client):
+    # The 401's diagnostic detail reaches the SourceError the daemon
+    # logs: WWW-Authenticate in its own field, cf-ray/server folded
+    # into the body prefix ahead of the snippet, tool + session age
+    # in the message. Non-allowlisted headers are dropped here too.
+    fake_client.set_behavior({"actions": {"chat_read_channel": {
+        "error401_times": 1,
+        "http_headers": {
+            "www-authenticate": 'Bearer realm="gateway", error="invalid_token"',
+            "cf-ray": "0123456789abcdef-ORD",
+            "server": "cloudflare",
+            "content-type": "application/json",
+            "set-cookie": "session=SECRET-COOKIE",
+        },
+        "http_body": '{"error": "unauthorized"}',
+    }}})
+    with pytest.raises(SourceError) as ei:
+        fake_client.source().fetch(CH, None)
+    err = ei.value
+    assert err.status == 401
+    assert err.www_authenticate == \
+        'Bearer realm="gateway", error="invalid_token"'
+    assert err.body.startswith(
+        "[cf-ray=0123456789abcdef-ORD server=cloudflare "
+        "content-type=application/json] ")
+    assert err.body.endswith('{"error": "unauthorized"}')
+    assert "SECRET-COOKIE" not in err.body
+    assert "chat_read_channel" in str(err)
+    assert "session_age=" in str(err)
+
+
+def test_gateway_http_401_header_value_cannot_forge_prefix(fake_client):
+    fake_client.set_behavior({"actions": {"chat_read_channel": {
+        "error401_times": 1,
+        "http_headers": {"cf-ray": "abc] [cf-ray=forged"},
+        "http_body": "unauthorized",
+    }}})
+    with pytest.raises(SourceError) as ei:
+        fake_client.source().fetch(CH, None)
+    assert ei.value.body == "[cf-ray=abc cf-ray=forged] unauthorized"
+
+
+def test_gateway_http_401_without_diagnostics_omits_fields(fake_client):
+    fake_client.set_behavior({"actions": {
+        "chat_read_channel": {"error401_times": 1}}})
+    with pytest.raises(SourceError) as ei:
+        fake_client.source().fetch(CH, None)
+    assert ei.value.status == 401
+    assert ei.value.www_authenticate is None
+    assert ei.value.body is None
+
+
+def test_gateway_http_401_malformed_diagnostics_degrade(fake_client):
+    # Wrong shapes from the child must not crash the adapter or reach
+    # the log unbounded: fields degrade to absent, status stays 401.
+    fake_client.set_behavior({"actions": {"chat_read_channel": {
+        "error401_times": 1,
+        "http_headers": ["cf-ray", "abc-ORD"],
+        "http_body": {"error": "unauthorized"},
+    }}})
+    with pytest.raises(SourceError) as ei:
+        fake_client.source().fetch(CH, None)
+    assert ei.value.status == 401
+    assert ei.value.www_authenticate is None
+    assert ei.value.body is None
+
+
+def test_gateway_http_401_diagnostic_values_capped(fake_client):
+    fake_client.set_behavior({"actions": {"chat_read_channel": {
+        "error401_times": 1,
+        "http_headers": {"cf-ray": "a" * 500},
+        "http_body": "x" * 5000,
+    }}})
+    with pytest.raises(SourceError) as ei:
+        fake_client.source().fetch(CH, None)
+    assert ei.value.body is not None
+    # Prefix (capped value) + capped snippet, nothing unbounded.
+    assert len(ei.value.body) <= 512 + 220
+    assert "a" * 201 not in ei.value.body
+
+
+def test_401_body_surrogate_redacted_in_daemon_log_fields(fake_client):
+    # End to end: a gateway error body echoing a surrogate reaches the
+    # adapter raw (SourceError contract) and the daemon's log fields
+    # redacted — the credential never reaches the log line.
+    from daemon import auth_log_fields
+    fake_client.set_behavior({"actions": {"chat_read_channel": {
+        "error401_times": 1,
+        "http_headers": {"cf-ray": "abc-ORD"},
+        "http_body": "rejected hsurr:SECRET-SURROGATE for this request",
+    }}})
+    with pytest.raises(SourceError) as ei:
+        fake_client.source().fetch(CH, None)
+    fields = auth_log_fields(
+        ei.value, phase="poll", attempt=1, max_attempts=3,
+        backoff_secs=15.0, started_at=0.0, last_good_poll=None,
+        clock=lambda: 100.0)
+    assert "SECRET-SURROGATE" not in fields["body"]
+    assert "<redacted>" in fields["body"]
+    assert "cf-ray=abc-ORD" in fields["body"]
+
+
 def test_fetch_thread_401_maps_to_401(fake_client):
     fake_client.set_behavior({"actions": {
         "chat_read_thread": {"error401_times": 1}}})
@@ -437,6 +550,27 @@ def test_startup_401_maps_to_401(fake_client):
     with pytest.raises(SourceError) as ei:
         fake_client.source().fetch(CH, None)
     assert ei.value.status == 401
+
+
+def test_startup_401_carries_diagnostics(fake_client):
+    # A 401 at initialize carries the same diagnostics, and the
+    # message says initialize (no session age exists yet).
+    fake_client.set_behavior({"not_ready": {
+        "http_status": 401,
+        "error": "MCP returned HTTP 401; the operation was not replayed",
+        "http_headers": {
+            "www-authenticate": 'Bearer realm="gateway"',
+            "cf-ray": "abc-ORD",
+        },
+        "http_body": "unauthorized",
+    }})
+    with pytest.raises(SourceError) as ei:
+        fake_client.source().fetch(CH, None)
+    err = ei.value
+    assert err.status == 401
+    assert err.www_authenticate == 'Bearer realm="gateway"'
+    assert err.body == "[cf-ray=abc-ORD] unauthorized"
+    assert "(initialize)" in str(err)
 
 
 def test_startup_401_maps_to_401_even_after_child_exits(fake_client, monkeypatch):

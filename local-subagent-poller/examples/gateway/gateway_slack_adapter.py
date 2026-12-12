@@ -42,7 +42,10 @@ Behavior:
 - Errors are typed, never matched on message text by the daemon. This
   adapter translates transport errors at the boundary: an HTTP 401
   becomes ``SourceError(status=401)`` (the daemon exits after 3
-  consecutive 401s), and a ``thread_not_found`` tool error becomes
+  consecutive 401s) carrying the response's diagnostic detail
+  (WWW-Authenticate, edge request id, capped body snippet — the
+  daemon logs them redacted, so a 401 log line can say which layer
+  rejected the request), and a ``thread_not_found`` tool error becomes
   ``SourceError(status=404)`` (the daemon drops the parent). A
   transport HTTP error other than 401 (an expired Mcp-Session-Id
   answers 404; a gateway fault answers 500) says nothing about the
@@ -83,6 +86,54 @@ from daemon import Channel, Config, ConfigError, SourceError
 from gateway_settings import SettingsError, load_settings
 
 _THREAD_PAGE = 100  # gateway read_thread limit (max)
+
+# Response headers the client may report as 401 diagnostics (the same
+# allowlist gateway_client.py captures; repeated here because the
+# adapter treats the client as an external process and validates its
+# output at the boundary instead of importing it).
+_DIAGNOSTIC_HEADERS = ("www-authenticate", "cf-ray", "server",
+                       "content-type", "retry-after", "date")
+
+
+def _auth_diagnostics(payload: dict[str, Any]) -> dict[str, str]:
+    """SourceError diagnostic kwargs from a serve error payload.
+
+    The client reports an HTTP error's allowlisted response headers
+    and a capped body snippet; the daemon logs www_authenticate and
+    body redacted. The remaining headers (cf-ray for gateway-side log
+    correlation, what answered) fold into the body as a compact
+    prefix, first so they survive the daemon's truncation. Shapes are
+    validated and values re-capped here: a malformed payload degrades
+    to missing fields, never a crash or an unbounded log line."""
+    headers: dict[str, str] = {}
+    raw_headers = payload.get("http_headers")
+    if isinstance(raw_headers, dict):
+        for name in _DIAGNOSTIC_HEADERS:
+            value = raw_headers.get(name)
+            if isinstance(value, str) and value:
+                headers[name] = " ".join(value.split())[:200]
+    www_authenticate = headers.pop("www-authenticate", None)
+    snippet = payload.get("http_body")
+    snippet = snippet[:512] if isinstance(snippet, str) and snippet else None
+    # Strip brackets from prefix values: a header value must not
+    # forge the prefix's structure. (www-authenticate keeps its own
+    # field verbatim; the daemon redacts it.)
+    prefix = " ".join(
+        f"{name}={headers[name].replace('[', '').replace(']', '')}"
+        for name in _DIAGNOSTIC_HEADERS if name in headers)
+    body = None
+    if prefix and snippet:
+        body = f"[{prefix}] {snippet}"
+    elif prefix:
+        body = f"[{prefix}]"
+    elif snippet:
+        body = snippet
+    fields: dict[str, str] = {}
+    if www_authenticate:
+        fields["www_authenticate"] = www_authenticate
+    if body:
+        fields["body"] = body
+    return fields
 
 
 class _ProcessDied(Exception):
@@ -126,6 +177,7 @@ class SlackSource:
         self.limit = int(opts.get("limit", 10))
         self.timeout = config.call_timeout_secs
         self._proc: subprocess.Popen | None = None
+        self._spawned_at: float | None = None  # monotonic, for session age
         self._next_id = 0
         self._buf = b""  # leftover bytes of the next stdout line, if any
 
@@ -194,12 +246,14 @@ class SlackSource:
             # redacts the message again at log time.
             err = str(ready.get("error") or "gateway client failed to start")[:200]
             if status == 401:
-                raise SourceError(f"gateway client failed to start: {err}",
-                                  status=401)
+                raise SourceError(
+                    f"gateway client failed to start (initialize): {err}",
+                    status=401, **_auth_diagnostics(ready))
             raise SourceError(f"gateway client failed to start: {err}")
         if ready.get("ready") is not True:
             self._drop_proc()
             raise SourceError(f"gateway client startup unexpected: {line[:200]}")
+        self._spawned_at = time.monotonic()
 
     def _read_line(self, proc: subprocess.Popen, timeout: float) -> str:
         """One stdout line from the client, bounded by ``timeout`` seconds.
@@ -236,6 +290,7 @@ class SlackSource:
         """Kill the client process, if any, and forget it. Idempotent:
         a second call after a death or a timeout is a no-op."""
         proc, self._proc = self._proc, None
+        self._spawned_at = None
         self._buf = b""
         if proc is None:
             return
@@ -331,10 +386,18 @@ class SlackSource:
                 if status == 401:
                     # The session is dead: drop it now, so the daemon's
                     # refresh and the next call start a fresh login instead
-                    # of replaying the same session.
+                    # of replaying the same session. Tool and session age
+                    # ride in the message: a 401 seconds after initialize
+                    # is per-request auth rejection, one hours into a
+                    # session reads differently.
+                    age = (time.monotonic() - self._spawned_at
+                           if self._spawned_at is not None else None)
+                    age_text = f"{age:.0f}s" if age is not None else "unknown"
                     self._drop_proc()
                     raise SourceError(
-                        f"gateway call failed: {err[:200]}", status=401)
+                        f"gateway call failed ({tool}, "
+                        f"session_age={age_text}): {err[:200]}",
+                        status=401, **_auth_diagnostics(resp))
                 if isinstance(status, int):
                     # A transport HTTP error (an expired Mcp-Session-Id
                     # answers 404; a gateway fault answers 500): it says
