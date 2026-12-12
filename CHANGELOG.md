@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.8.1 — 2026-12-11
+
+401 diagnostics for the generic gateway transport. Lone absorbed 401s
+persist after session reuse (~1-2/day; per-HTTP-request rate ~2-3e-4
+in both the login-churn and session-reuse eras, and one 401 landed on
+the first call seconds after a successful initialize), so the
+rejection is per-request auth, not session expiry — but the log line
+carried only "HTTP 401", which cannot say which layer rejected the
+request. The daemon already logged `SourceError.www_authenticate` /
+`body` redacted; nothing upstream populated them.
+
+### Added
+
+- **HTTP error diagnostics in the gateway client.** On an HTTP error,
+  `gateway_client.py` captures allowlisted response headers
+  (WWW-Authenticate, cf-ray, server, content-type, retry-after, date;
+  values capped and whitespace-collapsed) plus a 512-byte body
+  snippet onto the `McpError`, and `serve()` carries them as optional
+  `http_headers`/`http_body` fields on the not-ready line and
+  per-request error responses. Capture is bounded and failure-proof:
+  a body read that fails degrades to a missing field, never masks the
+  original error. Request headers are never captured; the one-shot
+  path and all message texts are unchanged.
+- **Diagnostics in the adapter's 401.** `gateway_slack_adapter.py`
+  populates `SourceError.www_authenticate` and folds the remaining
+  headers into `body` as a compact prefix ahead of the snippet
+  (cf-ray first, so it survives the daemon's truncation and can be
+  correlated with gateway-side logs), shape-validating and re-capping
+  the child's output at the boundary. The 401 message gains the tool
+  name and session age (`initialize` at startup): a 401 seconds after
+  initialize reads differently from one hours into a session. Auth
+  classification is unchanged — status only.
+
+Redeploy: same copy step as 1.8.0 (adapter + client), then restart;
+this change alone alters nothing live. Stacked on the 1.8.0 PR.
+
 ## 1.8.0 — 2026-12-10
 
 The gateway transport is generic and back in the public SDK. It first

@@ -3,11 +3,15 @@
 The gateway Client is stubbed: no live calls. The stub records send()
 calls and can raise McpError / CredentialError from initialize() or
 send(), so the loop's error handling is exercised without a gateway.
-Tool names come from a settings object with placeholder values.
+Tool names come from a settings object with placeholder values. The
+send() diagnostics tests use a real Client with a stubbed opener that
+raises HTTPError, so header/body capture is exercised end to end.
 """
+import email.message
 import io
 import json
 import sys
+import urllib.error
 
 import gateway_client as client_mod
 import pytest
@@ -191,6 +195,143 @@ def test_serve_initialize_credential_error_uses_fixed_string(serve_run):
     assert lines[0]["http_status"] is None
     assert "hsurr" not in lines[0]["error"]
     assert "SECRET-SURROGATE" not in lines[0]["error"]
+
+
+def _http_error(code=401, headers=None, body=b""):
+    hdrs = email.message.Message()
+    for name, value in (headers or {}).items():
+        hdrs[name] = value
+    return urllib.error.HTTPError(
+        "https://gateway.example.com/mcp", code, "error", hdrs,
+        io.BytesIO(body) if body is not None else None)
+
+
+def _client_raising(error):
+    client = client_mod.Client(SETTINGS)
+
+    class RaisingOpener:
+        def open(self, request, timeout=None):
+            raise error
+
+    client.opener = RaisingOpener()
+    return client
+
+
+def test_send_http_401_captures_allowlisted_diagnostics():
+    client = _client_raising(_http_error(headers={
+        "WWW-Authenticate": 'Bearer realm="gateway", error="invalid_token"',
+        "CF-Ray": "0123456789abcdef-ORD",
+        "Server": "cloudflare",
+        "Content-Type": "application/json",
+        "Set-Cookie": "session=SECRET-COOKIE",
+        "Mcp-Session-Id": "SECRET-SESSION",
+    }, body=b'{"error": "unauthorized"}'))
+    with pytest.raises(McpError) as ei:
+        client.send("tools/call", {"name": "chat_read_channel",
+                                   "arguments": {}})
+    err = ei.value
+    # Message text is unchanged; diagnostics ride as attributes.
+    assert str(err) == "MCP returned HTTP 401; the operation was not replayed"
+    assert err.http_status == 401
+    assert err.http_headers == {
+        "www-authenticate": 'Bearer realm="gateway", error="invalid_token"',
+        "cf-ray": "0123456789abcdef-ORD",
+        "server": "cloudflare",
+        "content-type": "application/json",
+    }
+    # Non-allowlisted headers never leave the client.
+    assert "SECRET-COOKIE" not in json.dumps(err.http_headers)
+    assert "SECRET-SESSION" not in json.dumps(err.http_headers)
+    assert err.http_body == '{"error": "unauthorized"}'
+
+
+def test_send_http_error_body_capped_and_binary_safe():
+    client = _client_raising(_http_error(body=b"\xff\xfe" + b"x" * 5000))
+    with pytest.raises(McpError) as ei:
+        client.send("tools/call", {"name": "chat_read_channel",
+                                   "arguments": {}})
+    assert ei.value.http_body is not None
+    assert len(ei.value.http_body) <= 512
+
+
+def test_send_http_error_without_headers_or_body():
+    client = _client_raising(_http_error(headers={}, body=None))
+    with pytest.raises(McpError) as ei:
+        client.send("tools/call", {"name": "chat_read_channel",
+                                   "arguments": {}})
+    assert ei.value.http_status == 401
+    assert ei.value.http_headers is None
+    assert ei.value.http_body is None
+
+
+def test_send_http_error_body_read_failure_is_suppressed():
+    class ExplodingBody:
+        def read(self, amt=-1):
+            raise OSError("connection reset")
+
+    error = _http_error(headers={"CF-Ray": "abc-ORD"}, body=b"")
+    error.fp = ExplodingBody()
+    client = _client_raising(error)
+    with pytest.raises(McpError) as ei:
+        client.send("tools/call", {"name": "chat_read_channel",
+                                   "arguments": {}})
+    # The original 401 surfaces; the failed body read is just absent.
+    assert ei.value.http_status == 401
+    assert ei.value.http_headers == {"cf-ray": "abc-ORD"}
+    assert ei.value.http_body is None
+
+
+def test_send_http_error_header_values_capped_and_collapsed():
+    client = _client_raising(_http_error(headers={
+        "WWW-Authenticate": "Bearer\n\trealm=" + "a" * 500,
+    }, body=b"nope"))
+    with pytest.raises(McpError) as ei:
+        client.send("tools/call", {"name": "chat_read_channel",
+                                   "arguments": {}})
+    value = ei.value.http_headers["www-authenticate"]
+    assert len(value) <= 200
+    assert "\n" not in value and "\t" not in value
+
+
+def test_serve_initialize_401_carries_diagnostics(serve_run):
+    stub, run = serve_run
+    stub.init_error = McpError(
+        "MCP returned HTTP 401; the operation was not replayed",
+        http_status=401,
+        http_headers={"www-authenticate": 'Bearer realm="gateway"',
+                      "cf-ray": "abc-ORD"},
+        http_body='{"error": "unauthorized"}')
+    code, lines = run([])
+    assert code == 1
+    assert lines[0]["http_status"] == 401
+    assert lines[0]["http_headers"]["cf-ray"] == "abc-ORD"
+    assert lines[0]["http_body"] == '{"error": "unauthorized"}'
+
+
+def test_serve_call_401_carries_diagnostics(serve_run):
+    stub, run = serve_run
+    stub.fail_error = McpError(
+        "MCP returned HTTP 401; the operation was not replayed",
+        http_status=401,
+        http_headers={"cf-ray": "abc-ORD"},
+        http_body="unauthorized")
+    stub.fail_times = 1
+    _code, lines = run([json.dumps({"id": 1, "tool": "chat_read_channel",
+                                    "arguments": {}})])
+    assert lines[1]["ok"] is False
+    assert lines[1]["http_status"] == 401
+    assert lines[1]["http_headers"] == {"cf-ray": "abc-ORD"}
+    assert lines[1]["http_body"] == "unauthorized"
+
+
+def test_serve_error_without_diagnostics_omits_fields(serve_run):
+    stub, run = serve_run
+    stub.init_error = McpError(
+        "MCP returned HTTP 401; the operation was not replayed")
+    _code, lines = run([])
+    assert lines[0]["http_status"] == 401  # parsed from the message
+    assert "http_headers" not in lines[0]
+    assert "http_body" not in lines[0]
 
 
 def test_serve_tool_error_result_is_reported_not_success(serve_run):
