@@ -30,7 +30,11 @@ deployment adopts when its source sits behind such a gateway.
   read tools); a failed request is answered `ok: false` and never kills
   the loop; startup and per-request failures are reported with fixed
   strings only, so no credential-bearing text reaches the daemon log
-  through the child's stderr.
+  through the child's stderr. An HTTP error additionally carries
+  diagnostics on its response line (`http_headers`: allowlisted
+  response headers — WWW-Authenticate, cf-ray, server, content-type,
+  retry-after, date; `http_body`: a 512-byte body snippet), omitted
+  when the gateway did not answer with an HTTP error.
 - `gateway_slack_adapter.py` — the Slack source adapter: one
   `gateway_client.py serve` process per adapter lifetime, initialized
   once; every poll's channel reads plus the sweep's reads share one MCP
@@ -41,12 +45,17 @@ deployment adopts when its source sits behind such a gateway.
   `thread_not_found` maps to 404 — a transport HTTP error other than
   401 (an expired Mcp-Session-Id answers 404) drops the session and
   resends the read once, then surfaces generic, so the daemon never
-  drops a parent for an expired session. A 401 at initialize is
-  reported by serve() as a structured not-ready line and mapped to an
-  auth error; the adapter parses the startup line before checking
-  whether the child has exited, so a fast exit cannot discard the
-  typed 401 as a generic startup failure. A thread fetch is bounded by
-  one call timeout in total.
+  drops a parent for an expired session. A 401 (at initialize or
+  mid-session) carries the diagnostics into the daemon's auth log —
+  WWW-Authenticate in its own field, the remaining headers folded
+  into the body field as a prefix ahead of the snippet, all redacted
+  by the daemon — plus the tool name and session age in the message,
+  so a 401 log line can say which layer rejected the request. A 401
+  at initialize is reported by serve() as a structured not-ready line
+  and mapped to an auth error; the adapter parses the startup line
+  before checking whether the child has exited, so a fast exit
+  cannot discard the typed 401 as a generic startup failure. A
+  thread fetch is bounded by one call timeout in total.
 
 ## Settings
 
